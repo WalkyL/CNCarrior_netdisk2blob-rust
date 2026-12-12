@@ -13,7 +13,7 @@
 |---|------|------|------|------|
 | R1 | 工作区 `cargo fmt` 全量对齐 | P0 | **已完成**(2026-12-13):`cargo fmt --all` 已提交 `c98e94e`,`--check` 通过 | 全 workspace |
 | R2 | 公网站点安装优先改版浏览器验收 | P0 | **部分**:`public/cloudflare/{index.html,install/index.html,data/install-catalog.json}` 在,本地静态检查过;浏览器人工验收未做 | `public/cloudflare/` |
-| R3 | Windows 真机后台常驻路径验收 | P0 | **部分**:`deploy/windows/{install.ps1,uninstall.ps1}` + `scripts/build-native-package.sh` 在;real-host(Scheduled Task)验收未做 | `deploy/windows/` |
+| R3 | Windows 真机后台常驻路径验收 | P0 | **已完成**(2026-12-13,DESKTOP-IFIFI85):native 包构建+smoke 过;install.ps1 修复 pwsh7 `Limited` + 注入控制 API key(`a035035`);任务 `CCBG-GatewayD` Running,`/healthz` 200,admin SPA 200 | `deploy/windows/` |
 | R4 | macOS 真机 launchd 路径 + 签名/公证 | P0 | **部分**:`deploy/macos/{install.sh,online.agi2030.ccbg.gatewayd.plist.template,uninstall.sh}` 在;launchd real-host 验收未做;Gatekeeper 签名/公证未配置 | `deploy/macos/` |
 | R5 | 部署机 ccbg01 联通凭据刷新 | P0 | **未完成**(运维):`192.168.1.49` `RSP_CODE=1001 无效登录信息`,`readyz=503`/`ListBuckets=500`,需操作者刷新凭据 | 运维(仓库外) |
 | R6 | Homebrew/winget 模板渲染 + 发布 | P1 | **部分**:`packaging/homebrew/*.template`、`packaging/winget/*.template` 在;渲染 + dry-run lint 未做;发布未做 | `packaging/` |
@@ -113,4 +113,5 @@
 - **R1 已完成**:`cargo fmt --all` 全量对齐,`cargo fmt --all -- --check` 通过,`cargo check --workspace` 通过;提交 `c98e94e`。
 - **R2 本地部分已完成**:`scripts/check-cloudflare-public-fingerprint.py` 通过(产物哈希 `0438a5…`);浏览器人工验收仍待做。
 - **R8 python 部分已完成**:`catalog-lint.py`、`check-onedrive-parking.py`、`check-onedrive-restore-checklist.py`、`check-backup-restore-drill.py` 均通过;**修复了 `license-check.py` 门禁失败**(3 个源文件补 `SPDX/Copyright` 头 + `.cache` 加入 `SKIP_DIRS`),提交 `7625c28`;OpenWrt/容器 smoke(bash 部分)仍待做。
-- 待做:R3 Windows 真机(需本机安装确认)、R6 Homebrew/winget 渲染(需先定义渲染步骤)、R7 本地 RC、其余外部宿主/凭据项。
+- **R3 已完成**(2026-12-13):Windows 真机(DESKTOP-IFIFI85)后台常驻验收通过 —— 构建 `x86_64-pc-windows-msvc` release 二进制并打包 `ccbg-windows-x86_64.zip`(SHA256 `05bca8…`),`check-native-package-smoke.sh` 通过;安装 `CCBG-GatewayD` Scheduled Task 为 Running,`/healthz` 200(healthy),admin SPA 200。期间修复 `deploy/windows/install.ps1` 两处:①pwsh7 下 `-RunLevel LeastPrivilege`→`Limited`;②admin 暴露 0.0.0.0:61081 需注入 `CCBG_CONTROL_API_KEY`(安装时生成并写入 `control-api.key`)。提交 `a035035`。
+- 待做:R6 Homebrew/winget 渲染(需先定义渲染步骤)、R7 本地 RC、其余外部宿主/凭据项。
