@@ -17,7 +17,7 @@
 | R4 | macOS 真机 launchd 路径 + 签名/公证 | P0 | **部分**:`deploy/macos/{install.sh,online.agi2030.ccbg.gatewayd.plist.template,uninstall.sh}` 在;launchd real-host 验收未做;Gatekeeper 签名/公证未配置 | `deploy/macos/` |
 | R5 | 部署机 ccbg01 联通凭据刷新 | P0 | **未完成**(运维):`192.168.1.49` `RSP_CODE=1001 无效登录信息`,`readyz=503`/`ListBuckets=500`,需操作者刷新凭据 | 运维(仓库外) |
 | R6 | Homebrew/winget 模板渲染 + 发布 | P1 | **部分**:`packaging/homebrew/*.template`、`packaging/winget/*.template` 在;渲染 + dry-run lint 未做;发布未做 | `packaging/` |
-| R7 | 正式 release + 公网上传 + provenance 发布 | P1 | **部分**:`scripts/{release-local.sh,generate-release-provenance.py,render-cloudflare-public-release-metadata.py,sync-cloudflare-release-cache.sh}` 在;formal release/上传/发布未做 | `scripts/` + `public/cloudflare/` |
+| R7 | 正式 release + 公网上传 + provenance 发布 | P1 | **部分**:本地 RC `v0.1.13-rc1` 已暂存(2026-12-13)于 `target/release-local/v0.1.13-rc1/`(LXC+Windows 产物+checksums+provenance);formal release/公网上传/provenance 发布未做(需外部 + GitHub 令牌) | `scripts/` + `public/cloudflare/` |
 | R8 | OpenWrt/容器包结构 smoke | P1 | **部分**:`deploy/openwrt/`、`deploy/lxc/` 在;fresh Task 3/4 证据未做 | `deploy/` |
 | R9 | `.43` release-candidate smoke | P1 | **未完成** | 发布/运维 |
 | R10 | SMB 聚合真机验证 | P2 | **未完成**:host-tooling/互操作限制,未声称通过 | `deploy/lxc/ccbg-smb-sidecar*` + `docs/smb-sidecar-host-test-matrix.md` |
@@ -114,4 +114,5 @@
 - **R2 本地部分已完成**:`scripts/check-cloudflare-public-fingerprint.py` 通过(产物哈希 `0438a5…`);浏览器人工验收仍待做。
 - **R8 python 部分已完成**:`catalog-lint.py`、`check-onedrive-parking.py`、`check-onedrive-restore-checklist.py`、`check-backup-restore-drill.py` 均通过;**修复了 `license-check.py` 门禁失败**(3 个源文件补 `SPDX/Copyright` 头 + `.cache` 加入 `SKIP_DIRS`),提交 `7625c28`;OpenWrt/容器 smoke(bash 部分)仍待做。
 - **R3 已完成**(2026-12-13):Windows 真机(DESKTOP-IFIFI85)后台常驻验收通过 —— 构建 `x86_64-pc-windows-msvc` release 二进制并打包 `ccbg-windows-x86_64.zip`(SHA256 `05bca8…`),`check-native-package-smoke.sh` 通过;安装 `CCBG-GatewayD` Scheduled Task 为 Running,`/healthz` 200(healthy),admin SPA 200。期间修复 `deploy/windows/install.ps1` 两处:①pwsh7 下 `-RunLevel LeastPrivilege`→`Limited`;②admin 暴露 0.0.0.0:61081 需注入 `CCBG_CONTROL_API_KEY`(安装时生成并写入 `control-api.key`)。提交 `a035035`。
-- 待做:R6 Homebrew/winget 渲染(需先定义渲染步骤)、R7 本地 RC、其余外部宿主/凭据项。
+- **R7 本地部分已完成**(2026-12-13):`release-local.sh v0.1.13-rc1` 成功暂存本地 release candidate(复用已构建 LXC + Windows 产物,`CCBG_RELEASE_ALLOW_DIRTY=true` 绕开 WSL git CRLF 误报;经 `target/wsl-cargo-bin` 包装器改用 Windows cargo/rustc,因 WSL cargo 过旧无法解析 `resolver` workspace)。产出在 `target/release-local/v0.1.13-rc1/`:`ccbg-lxc-package.tar.gz`+`.sha256`、`ccbg-windows-x86_64.zip`+`.sha256`、`ccbg-checksums.txt`、`release-provenance.{json,md}`(fingerprint `ccbg-0.1.12-walky-20260630`,commit `302dbc8`,dirty False,provenance SHA256 `342afd…`)。**注意**:WSL git `core.autocrlf` 未设(默认 false)导致 DrvFs 挂载下对 CRLF 工作树误报 160 个文件修改;`git -c core.autocrlf=true status --porcelain` 为空,树实为干净。formal release/上传/发布需外部 + GitHub 令牌。
+- 待做:R6 Homebrew/winget 渲染(需先定义渲染步骤)、正式 R7 发布(外部)、其余外部宿主/凭据项。
