@@ -290,8 +290,13 @@ impl MetadataStore {
         let mut enqueued = Vec::with_capacity(jobs.len());
 
         for job in jobs {
-            let next_version =
-                bump_object_version(&transaction, &job.target, &job.object.bucket, &job.object.key, now)?;
+            let next_version = bump_object_version(
+                &transaction,
+                &job.target,
+                &job.object.bucket,
+                &job.object.key,
+                now,
+            )?;
             let versioned = ReplicationJob {
                 object_version: next_version,
                 ..job.clone()
@@ -1035,7 +1040,11 @@ impl MetadataStore {
                     SELECT current_version FROM replication_object_versions
                     WHERE target = ?1 AND bucket = ?2 AND key = ?3
                  ), 0)",
-                params![original_job.target, original_job.object.bucket, original_job.object.key],
+                params![
+                    original_job.target,
+                    original_job.object.bucket,
+                    original_job.object.key
+                ],
                 |row| row.get::<_, i64>(0),
             )
             .map_err(MetadataError::Sqlite)? as u64;
@@ -2216,7 +2225,11 @@ impl MetadataStore {
         // pre-T01 database already has `replication_jobs` without that column,
         // so the ALTER must run first or the batch fails with
         // "no such column: object_version" (confirmed production failure).
-        ensure_replication_jobs_column(&connection, "object_version", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_replication_jobs_column(
+            &connection,
+            "object_version",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
@@ -3753,12 +3766,14 @@ mod tests {
         }
 
         // No new job was created and the entry is no longer open.
-        assert!(store
-            .latest_job_for_object("onedrive", "bucket-a", "dlq/stale.txt")
-            .expect("latest query should succeed")
-            .expect("superseded original job should remain")
-            .job_id
-            != 600);
+        assert!(
+            store
+                .latest_job_for_object("onedrive", "bucket-a", "dlq/stale.txt")
+                .expect("latest query should succeed")
+                .expect("superseded original job should remain")
+                .job_id
+                != 600
+        );
         assert_eq!(
             store
                 .count_dead_letter_jobs(Some("onedrive"), false)
@@ -3830,12 +3845,14 @@ mod tests {
         }
 
         // No new executable job was created.
-        assert!(!store
-            .latest_job_for_object("onedrive", "bucket-a", "dlq/prune.txt")
-            .expect("latest query should succeed")
-            .expect("original job should remain")
-            .job_id
-            != 600);
+        assert!(
+            !store
+                .latest_job_for_object("onedrive", "bucket-a", "dlq/prune.txt")
+                .expect("latest query should succeed")
+                .expect("original job should remain")
+                .job_id
+                != 600
+        );
         fs::remove_file(db_path).ok();
     }
 
@@ -3911,7 +3928,9 @@ mod tests {
                 ReplayOutcome::Replayed(job) => {
                     replayed_ids.push((original_job_id, job.job_id));
                 }
-                ReplayOutcome::Superseded { original_job_id, .. } => {
+                ReplayOutcome::Superseded {
+                    original_job_id, ..
+                } => {
                     superseded_ids.push(original_job_id);
                 }
             }
@@ -4927,7 +4946,10 @@ mod tests {
         );
         let jobs = reopened.load_pending_jobs(None).expect("jobs should load");
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].object_version, 5, "legacy job should be backfilled from job_id");
+        assert_eq!(
+            jobs[0].object_version, 5,
+            "legacy job should be backfilled from job_id"
+        );
 
         fs::remove_file(db_path).ok();
     }
@@ -4987,15 +5009,23 @@ mod tests {
         let db_path = temp_db_path();
         let store = MetadataStore::open(&db_path).expect("store should open");
 
-        assert!(store.claim_job(42, 1_000).expect("first claim should succeed"));
         assert!(
-            !store.claim_job(42, 2_000).expect("second claim should be rejected"),
+            store
+                .claim_job(42, 1_000)
+                .expect("first claim should succeed")
+        );
+        assert!(
+            !store
+                .claim_job(42, 2_000)
+                .expect("second claim should be rejected"),
             "a second claim for an already-claimed job must be rejected"
         );
 
         store.release_job_claim(42).expect("release should succeed");
         assert!(
-            store.claim_job(42, 3_000).expect("claim after release should succeed"),
+            store
+                .claim_job(42, 3_000)
+                .expect("claim after release should succeed"),
             "releasing a claim should permit a fresh claim"
         );
 
@@ -5011,7 +5041,9 @@ mod tests {
         // released at startup.
         assert!(store.claim_job(999, 1_000).expect("claim should succeed"));
         // A claim for a live job is not abandoned.
-        store.enqueue_jobs(&[sample_job(7)]).expect("job should persist");
+        store
+            .enqueue_jobs(&[sample_job(7)])
+            .expect("job should persist");
         assert!(store.claim_job(7, 1_000).expect("claim should succeed"));
 
         let removed = store
@@ -5019,7 +5051,9 @@ mod tests {
             .expect("cleanup should succeed");
         assert_eq!(removed, 1, "only the orphan claim should be cleared");
         assert!(
-            !store.claim_job(7, 2_000).expect("claim should still be held"),
+            !store
+                .claim_job(7, 2_000)
+                .expect("claim should still be held"),
             "a live job's claim must survive abandoned-claim cleanup"
         );
 
@@ -5093,9 +5127,11 @@ mod tests {
         );
 
         // The current job completes normally.
-        assert!(store
-            .try_claim_job(2, 2, 1_000)
-            .expect("current claim should succeed"));
+        assert!(
+            store
+                .try_claim_job(2, 2, 1_000)
+                .expect("current claim should succeed")
+        );
         assert!(
             store
                 .mark_job_completed_if_current(2, 2, 1)
@@ -5114,9 +5150,11 @@ mod tests {
         store
             .enqueue_jobs_with_versions(&[sample_job(1)])
             .expect("first version should persist");
-        assert!(store
-            .try_claim_job(1, 1, 1_000)
-            .expect("claim should succeed"));
+        assert!(
+            store
+                .try_claim_job(1, 1, 1_000)
+                .expect("claim should succeed")
+        );
 
         store
             .mark_job_superseded(1)
@@ -5158,12 +5196,16 @@ mod tests {
             .enqueue_jobs_with_versions(&[job1.clone(), job2.clone()])
             .expect("jobs should persist");
         // Both are distinct tuples, each at current version 1.
-        assert!(store
-            .try_claim_job(1, 1, 1_000)
-            .expect("claim should succeed"));
-        assert!(store
-            .try_claim_job(2, 1, 1_000)
-            .expect("claim should succeed"));
+        assert!(
+            store
+                .try_claim_job(1, 1, 1_000)
+                .expect("claim should succeed")
+        );
+        assert!(
+            store
+                .try_claim_job(2, 1, 1_000)
+                .expect("claim should succeed")
+        );
 
         let removed = store
             .recover_in_progress_jobs()
@@ -5171,9 +5213,11 @@ mod tests {
         assert_eq!(removed, 2, "all in-progress claims must be cleared");
 
         // After recovery both jobs are re-claimable (pending again).
-        assert!(store
-            .try_claim_job(1, 1, 2_000)
-            .expect("claim after recovery should succeed"));
+        assert!(
+            store
+                .try_claim_job(1, 1, 2_000)
+                .expect("claim after recovery should succeed")
+        );
 
         fs::remove_file(db_path).ok();
     }

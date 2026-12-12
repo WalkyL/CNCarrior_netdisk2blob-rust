@@ -900,7 +900,11 @@ mod tests {
         );
         assert!(upload.metadata.stored_size > plaintext.len() as u64);
 
-        let encrypted = upload.body.collect().await.expect("encrypted body should collect");
+        let encrypted = upload
+            .body
+            .collect()
+            .await
+            .expect("encrypted body should collect");
         assert_ne!(encrypted.as_ref(), plaintext.as_slice());
         assert!(encrypted.starts_with(b"CCBGENC1"));
         assert_eq!(
@@ -979,7 +983,9 @@ mod tests {
             logical_content_type: None,
         };
         let err = validate_encrypt_request(&request).unwrap_err();
-        assert!(matches!(err, CryptoError::InvalidRequest(msg) if msg.contains("chunk_plaintext_bytes")));
+        assert!(
+            matches!(err, CryptoError::InvalidRequest(msg) if msg.contains("chunk_plaintext_bytes"))
+        );
     }
 
     #[test]
@@ -1035,7 +1041,9 @@ mod tests {
             logical_content_type: Some("x".repeat(u16::MAX as usize + 1)),
         };
         let err = validate_encrypt_request(&request).unwrap_err();
-        assert!(matches!(err, CryptoError::InvalidRequest(msg) if msg.contains("logical_content_type")));
+        assert!(
+            matches!(err, CryptoError::InvalidRequest(msg) if msg.contains("logical_content_type"))
+        );
     }
 
     // === Round-trip edge cases ===
@@ -1157,12 +1165,8 @@ mod tests {
             Ok(Bytes::from_static(b"hello")),
             Err(BlobError::BodyStream("boom".to_string())),
         ]);
-        let upload = encrypt_upload(
-            ObjectBody::from_stream(source_stream),
-            request,
-            [0x22; 32],
-        )
-        .expect("encryption should initialize");
+        let upload = encrypt_upload(ObjectBody::from_stream(source_stream), request, [0x22; 32])
+            .expect("encryption should initialize");
         let result = upload.body.collect().await;
         assert!(result.is_err());
         let error_message = format!("{:?}", result.unwrap_err());
@@ -1198,7 +1202,10 @@ mod tests {
             }
             observed += 1;
         }
-        assert_eq!(error_count, 1, "terminal error must be emitted exactly once");
+        assert_eq!(
+            error_count, 1,
+            "terminal error must be emitted exactly once"
+        );
     }
 
     #[tokio::test]
@@ -1216,12 +1223,8 @@ mod tests {
             Ok(Bytes::from_static(b"hello")),
             Err(BlobError::BodyStream("boom".to_string())),
         ]);
-        let upload = encrypt_upload(
-            ObjectBody::from_stream(source_stream),
-            request,
-            [0x22; 32],
-        )
-        .expect("encryption should initialize");
+        let upload = encrypt_upload(ObjectBody::from_stream(source_stream), request, [0x22; 32])
+            .expect("encryption should initialize");
         let mut items = upload.body.into_stream();
         let mut error_count = 0usize;
         let mut observed = 0usize;
@@ -1513,7 +1516,8 @@ mod tests {
             buf[60] ^= 0xFF;
         }
 
-        let result = prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0x88; 32]).await;
+        let result =
+            prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0x88; 32]).await;
         assert!(result.is_err());
     }
 
@@ -1539,7 +1543,8 @@ mod tests {
         // Flip a bit in the header (magic bytes)
         buf[0] ^= 0xFF;
 
-        let result = prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0x99; 32]).await;
+        let result =
+            prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0x99; 32]).await;
         assert!(result.is_err());
     }
 
@@ -1566,11 +1571,7 @@ mod tests {
         // Truncate the header to less than ENVELOPE_FIXED_HEADER_LEN (50)
         let truncated = Bytes::copy_from_slice(&encrypted[..30]);
 
-        let result = prepare_decrypt_download(
-            ObjectBody::from_bytes(truncated),
-            [0xBB; 32],
-        )
-        .await;
+        let result = prepare_decrypt_download(ObjectBody::from_bytes(truncated), [0xBB; 32]).await;
         assert!(result.is_err());
     }
 
@@ -1596,7 +1597,8 @@ mod tests {
         // Overwrite magic bytes
         buf[0..8].copy_from_slice(b"BADMAGIC");
 
-        let result = prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xCC; 32]).await;
+        let result =
+            prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xCC; 32]).await;
         assert!(result.is_err());
     }
 
@@ -1622,7 +1624,8 @@ mod tests {
         // Set header length to a value smaller than ENVELOPE_FIXED_HEADER_LEN
         buf[8..12].copy_from_slice(&40u32.to_be_bytes());
 
-        let result = prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xDD; 32]).await;
+        let result =
+            prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xDD; 32]).await;
         assert!(result.is_err());
     }
 
@@ -1648,7 +1651,8 @@ mod tests {
         // Set algorithm byte to unsupported value
         buf[12] = 0xFF;
 
-        let result = prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xEE; 32]).await;
+        let result =
+            prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xEE; 32]).await;
         assert!(result.is_err());
     }
 
@@ -1676,11 +1680,7 @@ mod tests {
         // Truncate the encrypted payload
         let truncated = Bytes::copy_from_slice(&encrypted[..encrypted.len() / 2]);
 
-        let result = prepare_decrypt_download(
-            ObjectBody::from_bytes(truncated),
-            [0xFF; 32],
-        )
-        .await;
+        let result = prepare_decrypt_download(ObjectBody::from_bytes(truncated), [0xFF; 32]).await;
         assert!(result.is_err());
     }
 
@@ -1706,7 +1706,8 @@ mod tests {
         // Append garbage after the encrypted data
         buf.extend_from_slice(b"GARBAGE");
 
-        let result = prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0x88; 32]).await;
+        let result =
+            prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0x88; 32]).await;
         assert!(result.is_err());
     }
 
@@ -1734,8 +1735,9 @@ mod tests {
                 )
                 .expect("encrypt");
                 let encrypted = upload.body.collect().await.expect("collect");
-                let prepared =
-                    prepare_decrypt_download(encrypted.into(), kek).await.expect("prepare");
+                let prepared = prepare_decrypt_download(encrypted.into(), kek)
+                    .await
+                    .expect("prepare");
                 let decrypted = prepared.body.collect().await.expect("collect");
                 assert_eq!(decrypted.as_ref(), data.as_slice());
             });

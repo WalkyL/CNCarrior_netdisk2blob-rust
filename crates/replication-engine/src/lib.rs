@@ -613,7 +613,9 @@ mod tests {
 
         engine.publish_existing(jobs.clone());
         assert_eq!(engine.snapshot().pending_count, jobs.len());
-        let popped = engine.pop_next_ready().expect("published job should dequeue");
+        let popped = engine
+            .pop_next_ready()
+            .expect("published job should dequeue");
         assert_eq!(popped.object.key, "new.txt");
     }
 
@@ -838,7 +840,9 @@ mod tests {
         jobs[1].next_attempt_at_unix_ms = Some(2000);
         engine.replace_pending(jobs);
 
-        let popped = engine.pop_next_ready_at(2000).expect("job 2 should be ready");
+        let popped = engine
+            .pop_next_ready_at(2000)
+            .expect("job 2 should be ready");
         assert_eq!(popped.job_id, 2);
     }
 

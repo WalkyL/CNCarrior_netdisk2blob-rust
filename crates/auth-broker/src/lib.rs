@@ -1133,21 +1133,31 @@ mod tests {
 
     #[test]
     fn manual_input_prompt_error_display_messages() {
-        assert!(ManualInputPromptError::Expired
-            .to_string()
-            .contains("expired"));
-        assert!(ManualInputPromptError::Canceled
-            .to_string()
-            .contains("canceled"));
-        assert!(ManualInputPromptError::Answered
-            .to_string()
-            .contains("answered"));
-        assert!(ManualInputPromptError::EmptyAnswer
-            .to_string()
-            .contains("empty"));
-        assert!(ManualInputPromptError::MaxAttemptsReached
-            .to_string()
-            .contains("max attempts"));
+        assert!(
+            ManualInputPromptError::Expired
+                .to_string()
+                .contains("expired")
+        );
+        assert!(
+            ManualInputPromptError::Canceled
+                .to_string()
+                .contains("canceled")
+        );
+        assert!(
+            ManualInputPromptError::Answered
+                .to_string()
+                .contains("answered")
+        );
+        assert!(
+            ManualInputPromptError::EmptyAnswer
+                .to_string()
+                .contains("empty")
+        );
+        assert!(
+            ManualInputPromptError::MaxAttemptsReached
+                .to_string()
+                .contains("max attempts")
+        );
         let not_pending = ManualInputPromptError::NotPending("test".to_string());
         assert!(not_pending.to_string().contains("not pending"));
     }

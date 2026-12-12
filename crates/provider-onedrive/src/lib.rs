@@ -1595,7 +1595,10 @@ fn stable_graph_error_text(body: &str) -> String {
     let Some(error) = value.get("error") else {
         return trim_response_body(body);
     };
-    let code = error.get("code").and_then(|v| v.as_str()).unwrap_or_default();
+    let code = error
+        .get("code")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     let message = error
         .get("message")
         .and_then(|v| v.as_str())
@@ -2787,18 +2790,9 @@ mod tests {
             normalize_scope_string("  Files.Read  ,  User.Read  "),
             "Files.Read User.Read"
         );
-        assert_eq!(
-            normalize_scope_string(""),
-            DEFAULT_ONEDRIVE_SCOPES
-        );
-        assert_eq!(
-            normalize_scope_string("   "),
-            DEFAULT_ONEDRIVE_SCOPES
-        );
-        assert_eq!(
-            normalize_scope_string("a,,b,,c"),
-            "a b c"
-        );
+        assert_eq!(normalize_scope_string(""), DEFAULT_ONEDRIVE_SCOPES);
+        assert_eq!(normalize_scope_string("   "), DEFAULT_ONEDRIVE_SCOPES);
+        assert_eq!(normalize_scope_string("a,,b,,c"), "a b c");
     }
 
     #[test]
@@ -2965,9 +2959,7 @@ mod tests {
             scope: Some("Files.Read".to_string()),
             expires_in: Some(3600),
         };
-        let session = response
-            .into_session(None)
-            .expect("should succeed");
+        let session = response.into_session(None).expect("should succeed");
         assert_eq!(session.access_token, "tok");
         assert_eq!(session.refresh_token.as_deref(), Some("ref"));
         assert_eq!(session.token_type, "Bearer");
@@ -3036,10 +3028,7 @@ mod tests {
         assert_eq!(info.size, 42);
         assert_eq!(info.etag.as_deref(), Some("etag1"));
         assert_eq!(info.content_type.as_deref(), Some("text/plain"));
-        assert_eq!(
-            info.last_modified.as_deref(),
-            Some("2026-01-01T00:00:00Z")
-        );
+        assert_eq!(info.last_modified.as_deref(), Some("2026-01-01T00:00:00Z"));
     }
 
     #[test]
@@ -3145,7 +3134,10 @@ mod tests {
         let mut config = test_config_with_drive("https://graph.microsoft.com", "t");
         config.root_prefix = Some("  a/b  ".to_string());
         let adapter = OneDriveBlobAdapter::new(config);
-        assert_eq!(adapter.normalized_root_prefix(), Some("  a/b  ".to_string()));
+        assert_eq!(
+            adapter.normalized_root_prefix(),
+            Some("  a/b  ".to_string())
+        );
     }
 
     #[test]

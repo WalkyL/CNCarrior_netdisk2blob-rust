@@ -15,9 +15,8 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path as FsPath, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,7 +27,9 @@ use tracing::error;
 /// Recovers the inner value from a potentially poisoned mutex.
 /// If the mutex was poisoned (another thread panicked while holding the lock),
 /// this recovers the inner value instead of panicking.
-fn mutex_recover<T>(result: std::sync::LockResult<std::sync::MutexGuard<'_, T>>) -> std::sync::MutexGuard<'_, T> {
+fn mutex_recover<T>(
+    result: std::sync::LockResult<std::sync::MutexGuard<'_, T>>,
+) -> std::sync::MutexGuard<'_, T> {
     result.unwrap_or_else(|e| e.into_inner())
 }
 
@@ -248,8 +249,8 @@ impl AppState {
 #[cfg(test)]
 mod db_executor_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Simulates a command that runs its own transaction and commits *before*
     /// returning `Ok`, recording the commit in `commit_counter`. A command that
@@ -280,15 +281,20 @@ mod db_executor_tests {
         let counter = StdArc::new(AtomicUsize::new(0));
         let c = counter.clone();
         let caller_thread = std::thread::current().id();
-        let out = executor.execute(move || {
-            c.fetch_add(1, Ordering::SeqCst);
-            // The command must run on a different thread than the caller (the
-            // tokio blocking pool, not the async worker). std::thread::current()
-            // inside the closure captures the executing thread.
-            let executing = std::thread::current().id();
-            assert_ne!(executing, caller_thread, "command must run off the caller's thread");
-            Ok::<_, &'static str>(42u64)
-        }).await;
+        let out = executor
+            .execute(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                // The command must run on a different thread than the caller (the
+                // tokio blocking pool, not the async worker). std::thread::current()
+                // inside the closure captures the executing thread.
+                let executing = std::thread::current().id();
+                assert_ne!(
+                    executing, caller_thread,
+                    "command must run off the caller's thread"
+                );
+                Ok::<_, &'static str>(42u64)
+            })
+            .await;
         assert_eq!(out, Ok(42));
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
@@ -296,9 +302,9 @@ mod db_executor_tests {
     #[tokio::test]
     async fn execute_propagates_command_error_transparently() {
         let executor = DbExecutor::new(4);
-        let out = executor.execute::<(), _, _>(move || {
-            Err::<(), _>("boom")
-        }).await;
+        let out = executor
+            .execute::<(), _, _>(move || Err::<(), _>("boom"))
+            .await;
         assert_eq!(out, Err("boom"));
     }
 
@@ -309,7 +315,9 @@ mod db_executor_tests {
         // never see a success that skipped the commit.
         let executor = DbExecutor::new(4);
         let commits = StdArc::new(AtomicUsize::new(0));
-        let out = executor.execute(committed_command(commits.clone(), Ok(()))).await;
+        let out = executor
+            .execute(committed_command(commits.clone(), Ok(())))
+            .await;
         assert_eq!(out, Ok(()));
         assert_eq!(commits.load(Ordering::SeqCst), 1);
     }
@@ -320,9 +328,15 @@ mod db_executor_tests {
         // increment the commit counter, and the error must surface.
         let executor = DbExecutor::new(4);
         let commits = StdArc::new(AtomicUsize::new(0));
-        let out = executor.execute(committed_command(commits.clone(), Err("nope"))).await;
+        let out = executor
+            .execute(committed_command(commits.clone(), Err("nope")))
+            .await;
         assert_eq!(out, Err("nope"));
-        assert_eq!(commits.load(Ordering::SeqCst), 0, "a failed command must not report a commit");
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            0,
+            "a failed command must not report a commit"
+        );
     }
 
     #[tokio::test]
@@ -347,7 +361,8 @@ mod db_executor_tests {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     r.fetch_sub(1, Ordering::SeqCst);
                     Ok::<_, &'static str>(())
-                }).await
+                })
+                .await
             }));
         }
         for h in handles {
@@ -365,7 +380,9 @@ mod db_executor_tests {
         // After a command errors, its permit is released, so a subsequent
         // command can still be admitted (no leaked permit).
         let executor = DbExecutor::new(1);
-        let first = executor.execute::<(), _, _>(move || Err::<(), _>("boom")).await;
+        let first = executor
+            .execute::<(), _, _>(move || Err::<(), _>("boom"))
+            .await;
         assert_eq!(first, Err("boom"));
         let second = executor.execute(move || Ok::<_, &'static str>(7u64)).await;
         assert_eq!(second, Ok(7));
@@ -388,14 +405,19 @@ mod db_executor_tests {
                 exec.execute(move || {
                     s.lock().unwrap().push(i);
                     Ok::<_, &'static str>(())
-                }).await
+                })
+                .await
             }));
         }
         for h in handles {
             h.await.unwrap().unwrap();
         }
         let got = seq.lock().unwrap().clone();
-        assert_eq!(got, vec![0usize, 1, 2, 3, 4], "FIFO order violated: {got:?}");
+        assert_eq!(
+            got,
+            vec![0usize, 1, 2, 3, 4],
+            "FIFO order violated: {got:?}"
+        );
     }
 
     #[tokio::test]
@@ -408,18 +430,22 @@ mod db_executor_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let holder_executor = executor.clone();
         let holder = tokio::spawn(async move {
-            holder_executor.execute(move || {
-                let _ = tx.send(());
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                Ok::<_, &'static str>(())
-            }).await
+            holder_executor
+                .execute(move || {
+                    let _ = tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    Ok::<_, &'static str>(())
+                })
+                .await
         });
         // Wait until the holder command is running (permit consumed).
         let _ = rx.await;
         // This second caller will wait for the permit (held), then get cancelled.
         let waiter_executor = executor.clone();
         let waiter = tokio::spawn(async move {
-            waiter_executor.execute(move || Ok::<_, &'static str>(99u64)).await
+            waiter_executor
+                .execute(move || Ok::<_, &'static str>(99u64))
+                .await
         });
         // Cancel the waiter before the holder releases the permit.
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -474,16 +500,14 @@ use admin_api::{
     ObjectBatchExecutePayload, ObjectBatchItemPayload, ObjectBatchItemStatus,
     ObjectBatchObjectInput, ObjectBatchPreviewInput, ObjectBatchPreviewPayload,
     ObjectBatchRecoveryItemPayload, ObjectBatchRecoveryPayload, ObjectPlacementMode,
-    ProviderCredentialInput,
-    ProviderCredentialLeasePayload, ProviderCredentialPayload, ROUTE_ADMIN_CHANGE_PASSWORD,
-    ROUTE_ADMIN_LOGIN, ROUTE_ADMIN_LOGOUT, ROUTE_ADMIN_LOGS, ROUTE_ALERT_SUPPRESSIONS,
-    ROUTE_AUTH_CAPTURE_POLICY, ROUTE_BROWSER_FLOW_SESSION_HANDOFF, ROUTE_PROVIDER_CREDENTIALS,
-    ROUTE_OBJECT_BATCH_EXECUTE, ROUTE_OBJECT_BATCH_PREVIEW, ROUTE_REPLICATION_DLQ,
-    ROUTE_REPLICATION_DLQ_REPLAY_JOB,
-    ROUTE_REPLICATION_DLQ_REPLAY_TARGET, ROUTE_REPLICATION_RETRY_JOB, ROUTE_STATUS,
-    ROUTE_TOPOLOGY_UPDATE, ReplicationDlqEntryPayload, ReplicationDlqListPayload,
-    ReplicationDlqReplayPayload, ReplicationDlqTargetReplayPayload, ReplicationRetryPayload,
-    SuppressedAdminAlertRecord, TopologyUpdateInput,
+    ProviderCredentialInput, ProviderCredentialLeasePayload, ProviderCredentialPayload,
+    ROUTE_ADMIN_CHANGE_PASSWORD, ROUTE_ADMIN_LOGIN, ROUTE_ADMIN_LOGOUT, ROUTE_ADMIN_LOGS,
+    ROUTE_ALERT_SUPPRESSIONS, ROUTE_AUTH_CAPTURE_POLICY, ROUTE_BROWSER_FLOW_SESSION_HANDOFF,
+    ROUTE_OBJECT_BATCH_EXECUTE, ROUTE_OBJECT_BATCH_PREVIEW, ROUTE_PROVIDER_CREDENTIALS,
+    ROUTE_REPLICATION_DLQ, ROUTE_REPLICATION_DLQ_REPLAY_JOB, ROUTE_REPLICATION_DLQ_REPLAY_TARGET,
+    ROUTE_REPLICATION_RETRY_JOB, ROUTE_STATUS, ROUTE_TOPOLOGY_UPDATE, ReplicationDlqEntryPayload,
+    ReplicationDlqListPayload, ReplicationDlqReplayPayload, ReplicationDlqTargetReplayPayload,
+    ReplicationRetryPayload, SuppressedAdminAlertRecord, TopologyUpdateInput,
 };
 use anyhow::{Context, Result};
 use argon2::{
@@ -521,7 +545,6 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
-use tower_http::cors::AllowOrigin;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use blob_core::{
@@ -584,7 +607,8 @@ use tokio::{
 };
 #[cfg(test)]
 use tower::util::ServiceExt;
-use tower_http::{classify::ServerErrorsFailureClass, trace::TraceLayer, cors::CorsLayer};
+use tower_http::cors::AllowOrigin;
+use tower_http::{classify::ServerErrorsFailureClass, cors::CorsLayer, trace::TraceLayer};
 use tracing::{Span, info, info_span, warn};
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -6458,7 +6482,7 @@ impl AppConfig {
                 "CCBG_ADMIN_PASSWORD",
                 "CCBG_ADMIN_PASSWORD_FILE",
             ),
-admin_session_ttl_seconds: env_u64(
+            admin_session_ttl_seconds: env_u64(
                 "CCBG_ADMIN_SESSION_TTL_SECONDS",
                 DEFAULT_ADMIN_SESSION_TTL_SECONDS,
             )
@@ -6593,18 +6617,14 @@ impl OriginParts {
             anyhow::bail!("wildcard '*' is not allowed in origin entry: {trimmed}");
         }
         if trimmed.starts_with('\'') || trimmed.ends_with('\'') {
-            anyhow::bail!(
-                "CSP keyword source is not allowed in origin entry: {trimmed}"
-            );
+            anyhow::bail!("CSP keyword source is not allowed in origin entry: {trimmed}");
         }
         let lower = trimmed.to_ascii_lowercase();
         let (scheme, rest) = lower.split_once("://").ok_or_else(|| {
             anyhow::anyhow!("expected scheme://host[:port] in origin entry: {trimmed}")
         })?;
         if scheme != "http" && scheme != "https" {
-            anyhow::bail!(
-                "scheme must be http or https in origin entry: {trimmed}"
-            );
+            anyhow::bail!("scheme must be http or https in origin entry: {trimmed}");
         }
         // No path, query, fragment, or userinfo.
         if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
@@ -6650,16 +6670,13 @@ impl OriginParts {
     }
 
     fn effective_port(&self) -> u16 {
-        self.port.unwrap_or_else(|| default_port_for_scheme(&self.scheme))
+        self.port
+            .unwrap_or_else(|| default_port_for_scheme(&self.scheme))
     }
 }
 
 fn default_port_for_scheme(scheme: &str) -> u16 {
-    if scheme == "https" {
-        443
-    } else {
-        80
-    }
+    if scheme == "https" { 443 } else { 80 }
 }
 
 /// Serialize an IPv6 address the way a WHATWG URL parser does, which is what a
@@ -6736,10 +6753,7 @@ fn is_whatwg_ipv4_number_host(host: &str) -> bool {
             // hostname-shaped label that we can still validate/compare.
             return false;
         }
-        if let Some(hex) = part
-            .strip_prefix("0x")
-            .or_else(|| part.strip_prefix("0X"))
-        {
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
             // A bare `0x`/`0X` component parses as hex zero (WHATWG treats the
             // empty remainder after the prefix as 0), so it IS an IPv4-number
             // component and must not slip past the canonical-quad check.
@@ -6772,9 +6786,11 @@ fn split_origin_host_port(authority: &str) -> Result<(String, Option<u16>)> {
                     "unexpected characters after IPv6 literal in origin entry: {authority}"
                 )
             })?;
-            Some(port_str.parse::<u16>().map_err(|_| {
-                anyhow::anyhow!("invalid port in origin entry: {authority}")
-            })?)
+            Some(
+                port_str
+                    .parse::<u16>()
+                    .map_err(|_| anyhow::anyhow!("invalid port in origin entry: {authority}"))?,
+            )
         };
         // Canonicalize the IPv6 literal with WHATWG-compatible serialization so
         // the configured origin matches the browser's `Origin`/`Host` form
@@ -6790,14 +6806,12 @@ fn split_origin_host_port(authority: &str) -> Result<(String, Option<u16>)> {
         let port_part = parts.next().unwrap_or("");
         let host_part = parts.next().unwrap_or("");
         if host_part.is_empty() || host_part.contains(':') {
-            anyhow::bail!(
-                "IPv6 literals must be bracketed in origin entry: {authority}"
-            );
+            anyhow::bail!("IPv6 literals must be bracketed in origin entry: {authority}");
         }
         validate_host_label(host_part, authority)?;
-        let port = port_part.parse::<u16>().map_err(|_| {
-            anyhow::anyhow!("invalid port in origin entry: {authority}")
-        })?;
+        let port = port_part
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("invalid port in origin entry: {authority}"))?;
         Ok((host_part.to_string(), Some(port)))
     } else {
         validate_host_label(authority, authority)?;
@@ -6838,9 +6852,7 @@ fn validate_host_label(host: &str, authority: &str) -> Result<()> {
     // the shorthand verbatim would silently diverge from the browser's
     // serialized Origin (astra r4 #1).
     if is_whatwg_ipv4_number_host(host) && host.parse::<Ipv4Addr>().is_err() {
-        anyhow::bail!(
-            "IPv4 host must be a canonical dotted-quad in origin entry: {authority}"
-        );
+        anyhow::bail!("IPv4 host must be a canonical dotted-quad in origin entry: {authority}");
     }
     Ok(())
 }
@@ -7658,7 +7670,12 @@ impl ObjectBatchPreviewError {
 
 impl IntoResponse for ObjectBatchPreviewError {
     fn into_response(self) -> Response {
-        log_gateway_error_response(self.status, "object_batch_preview", Some(self.code), &self.message);
+        log_gateway_error_response(
+            self.status,
+            "object_batch_preview",
+            Some(self.code),
+            &self.message,
+        );
         (
             self.status,
             Json(ObjectBatchErrorPayload {
@@ -8204,8 +8221,8 @@ async fn main() -> Result<()> {
         credential_lease_probe: Arc::new(Mutex::new(CredentialLeaseProbeState {
             next_probe_at_unix_ms_by_provider: BTreeMap::new(),
         })),
-            credential_lease_probe_wake: Arc::new(Notify::new()),
-            admin_client_ip: Arc::new(Mutex::new(None)),
+        credential_lease_probe_wake: Arc::new(Notify::new()),
+        admin_client_ip: Arc::new(Mutex::new(None)),
         admin_sessions: Arc::new(Mutex::new(HashMap::new())),
         browser_flow_catalogs,
         provider_bridge_catalogs,
@@ -8810,16 +8827,19 @@ fn admin_default_credentials_active(state: &AppState) -> bool {
     // Check if we're using the implicit default "admin" username
     let expected_username = admin_username_for_config(&state.config);
     let is_default_username = state.config.admin_username.is_none() && expected_username == "admin";
-    
+
     // Check if we're using the implicit default "password" password
     let is_default_password = state.config.admin_password_plain.as_deref() == Some("password")
         || state.config.admin_password_hash.is_none();
-    
+
     // Default is active only when BOTH username and password are using implicit defaults
     // (no explicit configuration provided)
     if is_default_username && is_default_password {
         // Also check control plane state
-        if control_plane_admin_auth_snapshot(state).password_hash.is_some() {
+        if control_plane_admin_auth_snapshot(state)
+            .password_hash
+            .is_some()
+        {
             return false;
         }
         return true;
@@ -8832,14 +8852,22 @@ fn admin_password_changed_at_unix_ms(state: &AppState) -> Option<u64> {
 }
 
 fn admin_session_cookie_header(config: &AppConfig, session_id: &str, ttl_seconds: u64) -> String {
-    let secure_flag = if config.admin_cookie_secure { "; Secure" } else { "" };
+    let secure_flag = if config.admin_cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    };
     format!(
         "{ADMIN_SESSION_COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={ttl_seconds}{secure_flag}"
     )
 }
 
 fn expire_cookie_header(config: &AppConfig, cookie_name: &str) -> String {
-    let secure_flag = if config.admin_cookie_secure { "; Secure" } else { "" };
+    let secure_flag = if config.admin_cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    };
     format!("{cookie_name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure_flag}")
 }
 
@@ -8880,7 +8908,8 @@ fn test_app_config() -> AppConfig {
             fallback_read_order: vec![],
             onedrive_enabled: false,
             replication_mode: ReplicationMode::AsyncBackup,
-        }).expect("valid test topology"),
+        })
+        .expect("valid test topology"),
         s3_access_key_id: "ccbg".to_string(),
         s3_secret_access_key: "change-me".to_string(),
         s3_region: "us-east-1".to_string(),
@@ -8974,7 +9003,9 @@ mod admin_frame_ancestors_tests {
     #[test]
     fn origin_parse_accepts_plain_origin() {
         assert_eq!(
-            OriginParts::parse("http://192.168.1.1").unwrap().to_origin_string(),
+            OriginParts::parse("http://192.168.1.1")
+                .unwrap()
+                .to_origin_string(),
             "http://192.168.1.1"
         );
     }
@@ -8982,7 +9013,9 @@ mod admin_frame_ancestors_tests {
     #[test]
     fn origin_parse_lowercases_scheme_and_host() {
         assert_eq!(
-            OriginParts::parse("HTTP://192.168.1.1").unwrap().to_origin_string(),
+            OriginParts::parse("HTTP://192.168.1.1")
+                .unwrap()
+                .to_origin_string(),
             "http://192.168.1.1"
         );
         assert_eq!(
@@ -9081,12 +9114,16 @@ mod admin_frame_ancestors_tests {
     #[test]
     fn origin_parse_accepts_hostnames_and_underscore() {
         assert_eq!(
-            OriginParts::parse("https://router.lan:8443").unwrap().to_origin_string(),
+            OriginParts::parse("https://router.lan:8443")
+                .unwrap()
+                .to_origin_string(),
             "https://router.lan:8443"
         );
         // An underscore is tolerated for internal hostnames.
         assert_eq!(
-            OriginParts::parse("http://my_router.lan").unwrap().to_origin_string(),
+            OriginParts::parse("http://my_router.lan")
+                .unwrap()
+                .to_origin_string(),
             "http://my_router.lan"
         );
     }
@@ -9095,7 +9132,9 @@ mod admin_frame_ancestors_tests {
     fn origin_parse_requires_canonical_ipv4() {
         // A canonical dotted-quad is accepted.
         assert_eq!(
-            OriginParts::parse("http://192.168.1.1").unwrap().to_origin_string(),
+            OriginParts::parse("http://192.168.1.1")
+                .unwrap()
+                .to_origin_string(),
             "http://192.168.1.1"
         );
         // A noncanonical IPv4 (browser would resolve `127.1` to `127.0.0.1`) is
@@ -9124,7 +9163,9 @@ mod admin_frame_ancestors_tests {
         // Mixed alphanumeric parts are NOT IPv4 numbers; they stay hostnames
         // (a browser keeps `dead.beef` and `0xdead.beef` as labels).
         assert_eq!(
-            OriginParts::parse("http://dead.beef").unwrap().to_origin_string(),
+            OriginParts::parse("http://dead.beef")
+                .unwrap()
+                .to_origin_string(),
             "http://dead.beef"
         );
     }
@@ -9136,29 +9177,41 @@ mod admin_frame_ancestors_tests {
         // `[::ffff:192.0.2.1]`). This keeps the CORS allow-list byte-compatible
         // with the browser's Origin header (astra r4 #1).
         assert_eq!(
-            OriginParts::parse("http://[::ffff:192.0.2.1]").unwrap().to_origin_string(),
+            OriginParts::parse("http://[::ffff:192.0.2.1]")
+                .unwrap()
+                .to_origin_string(),
             "http://[::ffff:c000:201]"
         );
         assert_eq!(
-            OriginParts::parse("http://[::ffff:c000:201]").unwrap().to_origin_string(),
+            OriginParts::parse("http://[::ffff:c000:201]")
+                .unwrap()
+                .to_origin_string(),
             "http://[::ffff:c000:201]"
         );
         assert_eq!(
-            OriginParts::parse("http://[::192.0.2.1]").unwrap().to_origin_string(),
+            OriginParts::parse("http://[::192.0.2.1]")
+                .unwrap()
+                .to_origin_string(),
             "http://[::c000:201]"
         );
         // Ordinary IPv6 compresses the longest zero-run (first on tie), and
         // lowercase hex, matching WHATWG.
         assert_eq!(
-            OriginParts::parse("http://[2001:db8::1]").unwrap().to_origin_string(),
+            OriginParts::parse("http://[2001:db8::1]")
+                .unwrap()
+                .to_origin_string(),
             "http://[2001:db8::1]"
         );
         assert_eq!(
-            OriginParts::parse("http://[0:0:0:0:0:0:0:1]").unwrap().to_origin_string(),
+            OriginParts::parse("http://[0:0:0:0:0:0:0:1]")
+                .unwrap()
+                .to_origin_string(),
             "http://[::1]"
         );
         assert_eq!(
-            OriginParts::parse("http://[0:0:0:0:0:0:0:0]").unwrap().to_origin_string(),
+            OriginParts::parse("http://[0:0:0:0:0:0:0:0]")
+                .unwrap()
+                .to_origin_string(),
             "http://[::]"
         );
         assert_eq!(
@@ -9185,10 +9238,10 @@ mod admin_frame_ancestors_tests {
     #[test]
     fn parse_rejects_any_invalid_entry() {
         // A single bad entry aborts the whole config (no silent drop).
-        assert!(parse_frame_ancestors(Some(
-            "http://192.168.1.1,http://evil:99999".to_string()
-        ))
-        .is_err());
+        assert!(
+            parse_frame_ancestors(Some("http://192.168.1.1,http://evil:99999".to_string()))
+                .is_err()
+        );
     }
 
     #[test]
@@ -9204,7 +9257,11 @@ mod admin_frame_ancestors_tests {
                 "https://router.lan:8443".to_string()
             ]
         );
-        assert!(parse_frame_ancestors(Some("  ,  ".to_string())).unwrap().is_none());
+        assert!(
+            parse_frame_ancestors(Some("  ,  ".to_string()))
+                .unwrap()
+                .is_none()
+        );
         assert!(parse_frame_ancestors(None).unwrap().is_none());
     }
 
@@ -9212,12 +9269,17 @@ mod admin_frame_ancestors_tests {
     fn cors_allow_origins_are_always_valid_header_values() {
         // The validated ancestors are guaranteed parseable as HeaderValue, so
         // admin_cors cannot silently weaken the allow-list (kimi #1 / astra #5).
-        let origins = vec!["http://192.168.1.1".to_string(), "https://router.lan:8443".to_string()];
+        let origins = vec![
+            "http://192.168.1.1".to_string(),
+            "https://router.lan:8443".to_string(),
+        ];
         let layer = admin_cors(Some(&origins));
         // The layer is constructed without panicking; assert the invariant via a
         // direct re-parse that mirrors the map closure.
         for origin in &origins {
-            origin.parse::<HeaderValue>().expect("validated ancestor is a HeaderValue");
+            origin
+                .parse::<HeaderValue>()
+                .expect("validated ancestor is a HeaderValue");
         }
         let _ = layer;
     }
@@ -9479,7 +9541,11 @@ async fn require_admin_csrf_safe(
         return Ok(next.run(req).await);
     }
 
-    let Some(origin) = req.headers().get("origin").and_then(|value| value.to_str().ok()) else {
+    let Some(origin) = req
+        .headers()
+        .get("origin")
+        .and_then(|value| value.to_str().ok())
+    else {
         return Ok(next.run(req).await);
     };
     let origin = origin.trim();
@@ -9507,7 +9573,9 @@ async fn require_admin_csrf_safe(
             .map(|value| value.0.ip().to_string())
             .unwrap_or_else(|| "unknown".to_string());
         warn!(origin = %origin, client_ip = %client_ip, "rejected cross-origin admin write");
-        return Err(ControlApiError::forbidden("cross-origin admin write rejected"));
+        return Err(ControlApiError::forbidden(
+            "cross-origin admin write rejected",
+        ));
     }
 
     Ok(next.run(req).await)
@@ -13632,7 +13700,9 @@ fn note_provider_auth_failure_on_request(
     }
     record.requires_reauth = Some(true);
     record.credential_generation = Some(current_generation);
-    if let Err(persist_error) = persist_provider_credential_lease_record(&state.config, provider, &record) {
+    if let Err(persist_error) =
+        persist_provider_credential_lease_record(&state.config, provider, &record)
+    {
         warn!(
             provider = provider.as_str(),
             error = %persist_error,
@@ -14066,9 +14136,10 @@ fn build_admin_alerts(
         // that detection latency as a warn instead of waiting for a 503. Only
         // applies to providers the lease-probe loop actually re-verifies;
         // OneDrive has no probe loop, so a stale marker there is not meaningful.
-        if let (Ok(provider_id), Some(last_verified_at_unix_ms)) =
-            (ProviderId::parse(lease.provider), lease.last_verified_at_unix_ms)
-        {
+        if let (Ok(provider_id), Some(last_verified_at_unix_ms)) = (
+            ProviderId::parse(lease.provider),
+            lease.last_verified_at_unix_ms,
+        ) {
             if !provider_supports_credential_lease_probe(provider_id) {
                 continue;
             }
@@ -14090,10 +14161,7 @@ fn build_admin_alerts(
                     AdminAlertPayload {
                         id: format!("{}_credential_verification_stale", lease.provider),
                         severity: "warn",
-                        title: format!(
-                            "{} credential verification is stale",
-                            lease.label
-                        ),
+                        title: format!("{} credential verification is stale", lease.label),
                         detail: format!(
                             "lease_status={} | last_verified_unix_ms={} ({}ms ago) | {}",
                             lease.status,
@@ -14289,7 +14357,13 @@ enum CredentialVerificationOutcome {
 fn provider_credential_lease_summary_from_health(
     provider: ProviderId,
     health: &blob_core::ServiceHealth,
-) -> (String, String, bool, Option<String>, CredentialVerificationOutcome) {
+) -> (
+    String,
+    String,
+    bool,
+    Option<String>,
+    CredentialVerificationOutcome,
+) {
     let joined_notes = health.notes.join(" | ");
     let provider_name = provider_label(provider);
     let requires_reauth = provider_error_implies_reauth(provider, &joined_notes);
@@ -14470,10 +14544,14 @@ async fn maybe_probe_provider_credential_lease(
         .lock()
         .expect("credential lease probe state poisoned");
     let advance_ms = credential_lease_probe_advance_ms(
-        state.config.provider_credential_lease_probe_interval_seconds,
+        state
+            .config
+            .provider_credential_lease_probe_interval_seconds,
         effective_requires_reauth,
     );
-    guard.next_probe_at_unix_ms_by_provider.insert(provider, now.saturating_add(advance_ms));
+    guard
+        .next_probe_at_unix_ms_by_provider
+        .insert(provider, now.saturating_add(advance_ms));
     Ok(())
 }
 
@@ -14995,17 +15073,22 @@ async fn admin_index(State(state): State<AppState>) -> Response {
     );
     headers.insert(
         "content-security-policy",
-        csp.parse().expect("content-security-policy should be a valid header value"),
+        csp.parse()
+            .expect("content-security-policy should be a valid header value"),
     );
     if frame_ancestors == "'none'" {
         headers.insert(
             "x-frame-options",
-            "DENY".parse().expect("x-frame-options should be a valid header value"),
+            "DENY"
+                .parse()
+                .expect("x-frame-options should be a valid header value"),
         );
     }
     headers.insert(
         "x-content-type-options",
-        "nosniff".parse().expect("x-content-type-options should be a valid header value"),
+        "nosniff"
+            .parse()
+            .expect("x-content-type-options should be a valid header value"),
     );
     headers.insert(
         "referrer-policy",
@@ -15619,37 +15702,41 @@ async fn run_provider_limit_probe_stream(
 
     let handle = tokio::spawn(async move {
         match execute_provider_limit_probe(state, provider, input, Some(sender.clone())).await {
-             Ok(payload) => {
-                let _ = sender.send(ProviderLimitProbeEventPayload {
-                    event: "completed",
-                    checked_at_unix_ms: current_unix_ms(),
-                    message: format!("size probe completed for {}", payload.label),
-                    size_bytes: None,
-                    probe_chunk_size_bytes: None,
-                    key: None,
-                    read_bytes: None,
-                    read_elapsed_ms: None,
-                    read_bytes_per_sec: None,
-                    step: None,
-                    payload: Some(payload),
-                    error: None,
-                }).await;
+            Ok(payload) => {
+                let _ = sender
+                    .send(ProviderLimitProbeEventPayload {
+                        event: "completed",
+                        checked_at_unix_ms: current_unix_ms(),
+                        message: format!("size probe completed for {}", payload.label),
+                        size_bytes: None,
+                        probe_chunk_size_bytes: None,
+                        key: None,
+                        read_bytes: None,
+                        read_elapsed_ms: None,
+                        read_bytes_per_sec: None,
+                        step: None,
+                        payload: Some(payload),
+                        error: None,
+                    })
+                    .await;
             }
             Err(error) => {
-                let _ = sender.send(ProviderLimitProbeEventPayload {
-                    event: "error",
-                    checked_at_unix_ms: current_unix_ms(),
-                    message: error.to_string(),
-                    size_bytes: None,
-                    probe_chunk_size_bytes: None,
-                    key: None,
-                    read_bytes: None,
-                    read_elapsed_ms: None,
-                    read_bytes_per_sec: None,
-                    step: None,
-                    payload: None,
-                    error: Some(error.to_string()),
-                }).await;
+                let _ = sender
+                    .send(ProviderLimitProbeEventPayload {
+                        event: "error",
+                        checked_at_unix_ms: current_unix_ms(),
+                        message: error.to_string(),
+                        size_bytes: None,
+                        probe_chunk_size_bytes: None,
+                        key: None,
+                        read_bytes: None,
+                        read_elapsed_ms: None,
+                        read_bytes_per_sec: None,
+                        step: None,
+                        payload: None,
+                        error: Some(error.to_string()),
+                    })
+                    .await;
             }
         }
     });
@@ -17378,9 +17465,7 @@ async fn preview_object_batch_unlocked(
     if input.objects.is_empty() || input.objects.len() > OBJECT_BATCH_REQUEST_LIMIT {
         return Err(ObjectBatchPreviewError::bad_request(
             "invalid_path",
-            format!(
-                "batch object count must be between 1 and {OBJECT_BATCH_REQUEST_LIMIT}"
-            ),
+            format!("batch object count must be between 1 and {OBJECT_BATCH_REQUEST_LIMIT}"),
             action,
         ));
     }
@@ -17496,10 +17581,9 @@ async fn preview_object_batch_unlocked(
                             action,
                         )
                     })?;
-                let key = validate_object_batch_key(&format!("{prefix}{basename}"))
-                    .map_err(|message| {
-                        ObjectBatchPreviewError::bad_request("invalid_path", message, action)
-                    })?;
+                let key = validate_object_batch_key(&format!("{prefix}{basename}")).map_err(
+                    |message| ObjectBatchPreviewError::bad_request("invalid_path", message, action),
+                )?;
                 Some(ObjectBatchObjectInput {
                     bucket: bucket.clone(),
                     key,
@@ -17541,29 +17625,30 @@ async fn preview_object_batch_unlocked(
     let mut first_failure: Option<(&'static str, String)> = None;
 
     for (ordinal, source, destination, expected_identity) in normalized {
-        let home_provider = match persisted_or_primary_home_provider(state, &source.bucket, &source.key) {
-            Ok(provider) => provider,
-            Err(error) => {
-                let message = error.to_string();
-                record_object_batch_failure(
-                    &mut first_failure,
-                    &mut preview_items,
-                    "source_unverifiable",
-                    message.clone(),
-                    object_batch_item(
-                        ordinal,
-                        source,
-                        selection.read_source,
-                        None,
-                        destination,
-                        ObjectBatchItemStatus::Unverifiable,
-                        Some("source_unverifiable"),
-                        message,
-                    ),
-                );
-                continue;
-            }
-        };
+        let home_provider =
+            match persisted_or_primary_home_provider(state, &source.bucket, &source.key) {
+                Ok(provider) => provider,
+                Err(error) => {
+                    let message = error.to_string();
+                    record_object_batch_failure(
+                        &mut first_failure,
+                        &mut preview_items,
+                        "source_unverifiable",
+                        message.clone(),
+                        object_batch_item(
+                            ordinal,
+                            source,
+                            selection.read_source,
+                            None,
+                            destination,
+                            ObjectBatchItemStatus::Unverifiable,
+                            Some("source_unverifiable"),
+                            message,
+                        ),
+                    );
+                    continue;
+                }
+            };
         let home_backend = match backend_for_provider(state, home_provider) {
             Ok(backend) => backend,
             Err(error) => {
@@ -17588,7 +17673,10 @@ async fn preview_object_batch_unlocked(
             }
         };
         if !object_batch_identity_is_verifiable(&expected_identity) {
-            let message = format!("source identity is not verifiable: {}/{}", source.bucket, source.key);
+            let message = format!(
+                "source identity is not verifiable: {}/{}",
+                source.bucket, source.key
+            );
             record_object_batch_failure(
                 &mut first_failure,
                 &mut preview_items,
@@ -17638,7 +17726,10 @@ async fn preview_object_batch_unlocked(
                 };
                 let actual_identity = object_batch_identity_snapshot(&actual);
                 if !object_batch_identity_is_verifiable(&actual_identity) {
-                    let message = format!("source identity is not verifiable: {}/{}", source.bucket, source.key);
+                    let message = format!(
+                        "source identity is not verifiable: {}/{}",
+                        source.bucket, source.key
+                    );
                     record_object_batch_failure(
                         &mut first_failure,
                         &mut preview_items,
@@ -17658,7 +17749,8 @@ async fn preview_object_batch_unlocked(
                     continue;
                 }
                 if !object_batch_identity_matches(&expected_identity, &actual_identity) {
-                    let message = format!("source identity changed: {}/{}", source.bucket, source.key);
+                    let message =
+                        format!("source identity changed: {}/{}", source.bucket, source.key);
                     record_object_batch_failure(
                         &mut first_failure,
                         &mut preview_items,
@@ -17734,7 +17826,10 @@ async fn preview_object_batch_unlocked(
             ObjectBatchAction::Move => !capabilities.write || !capabilities.delete,
         };
         if unsupported {
-            let message = format!("provider {} lacks required object capabilities", home_provider.as_str());
+            let message = format!(
+                "provider {} lacks required object capabilities",
+                home_provider.as_str()
+            );
             record_object_batch_failure(
                 &mut first_failure,
                 &mut preview_items,
@@ -17888,7 +17983,10 @@ async fn preview_object_batch_unlocked(
 
         match destination_has_gateway_metadata(state, &destination.bucket, &destination.key) {
             Ok(true) => {
-                let message = format!("destination gateway metadata already exists: {}/{}", destination.bucket, destination.key);
+                let message = format!(
+                    "destination gateway metadata already exists: {}/{}",
+                    destination.bucket, destination.key
+                );
                 record_object_batch_failure(
                     &mut first_failure,
                     &mut preview_items,
@@ -17930,9 +18028,15 @@ async fn preview_object_batch_unlocked(
             }
         }
 
-        match home_backend.head_object(&destination.bucket, &destination.key).await {
+        match home_backend
+            .head_object(&destination.bucket, &destination.key)
+            .await
+        {
             Ok(_) => {
-                let message = format!("destination object already exists: {}/{}", destination.bucket, destination.key);
+                let message = format!(
+                    "destination object already exists: {}/{}",
+                    destination.bucket, destination.key
+                );
                 record_object_batch_failure(
                     &mut first_failure,
                     &mut preview_items,
@@ -18032,16 +18136,25 @@ async fn preview_object_batch_unlocked(
 }
 
 fn canonical_lowercase_uuid_v4(value: &str) -> bool {
-    if value.len() != 36 { return false; }
+    if value.len() != 36 {
+        return false;
+    }
     for (index, character) in value.chars().enumerate() {
         if matches!(index, 8 | 13 | 18 | 23) {
-            if character != '-' { return false; }
-        } else if !character.is_ascii_hexdigit() || character.is_ascii_uppercase() { return false; }
+            if character != '-' {
+                return false;
+            }
+        } else if !character.is_ascii_hexdigit() || character.is_ascii_uppercase() {
+            return false;
+        }
     }
     value.as_bytes()[14] == b'4' && matches!(value.as_bytes()[19], b'8'..=b'b')
 }
 
-fn object_batch_fingerprint(principal: &AdminAuthenticatedPrincipal, input: &ObjectBatchExecuteInput) -> String {
+fn object_batch_fingerprint(
+    principal: &AdminAuthenticatedPrincipal,
+    input: &ObjectBatchExecuteInput,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(principal.0.as_bytes());
     hasher.update([0]);
@@ -18049,33 +18162,101 @@ fn object_batch_fingerprint(principal: &AdminAuthenticatedPrincipal, input: &Obj
     hex::encode(hasher.finalize())
 }
 
-fn batch_action_input(plan: &ObjectBatchPlanRecord, object: &ObjectBatchPlannedObject, operator: Option<String>, ticket: Option<String>, notes: Option<String>) -> ObjectActionInput {
+fn batch_action_input(
+    plan: &ObjectBatchPlanRecord,
+    object: &ObjectBatchPlannedObject,
+    operator: Option<String>,
+    ticket: Option<String>,
+    notes: Option<String>,
+) -> ObjectActionInput {
     match plan.action {
-        ObjectBatchAction::Delete => ObjectActionInput::Delete { bucket: object.source.bucket.clone(), key: object.source.key.clone(), mode: ObjectActionMode::GatewayManaged, provider: None, operator, ticket, notes },
+        ObjectBatchAction::Delete => ObjectActionInput::Delete {
+            bucket: object.source.bucket.clone(),
+            key: object.source.key.clone(),
+            mode: ObjectActionMode::GatewayManaged,
+            provider: None,
+            operator,
+            ticket,
+            notes,
+        },
         ObjectBatchAction::Move => {
-            let destination = object.destination.as_ref().expect("move plan object should have destination");
-            ObjectActionInput::Move { source_bucket: object.source.bucket.clone(), source_key: object.source.key.clone(), destination_bucket: destination.bucket.clone(), destination_key: destination.key.clone(), mode: ObjectActionMode::GatewayManaged, source_provider: None, destination_provider: None, operator, ticket, notes }
+            let destination = object
+                .destination
+                .as_ref()
+                .expect("move plan object should have destination");
+            ObjectActionInput::Move {
+                source_bucket: object.source.bucket.clone(),
+                source_key: object.source.key.clone(),
+                destination_bucket: destination.bucket.clone(),
+                destination_key: destination.key.clone(),
+                mode: ObjectActionMode::GatewayManaged,
+                source_provider: None,
+                destination_provider: None,
+                operator,
+                ticket,
+                notes,
+            }
         }
     }
 }
 
-fn batch_item_for_plan(object: &ObjectBatchPlannedObject, status: ObjectBatchItemStatus, reason_code: Option<&str>, message: Option<String>, warnings: Vec<String>) -> ObjectBatchItemPayload {
-    ObjectBatchItemPayload { ordinal: object.ordinal, source: object.source.clone(), read_source: object.read_source.as_str().to_string(), home_provider: object.home_provider.as_str().to_string(), destination: object.destination.clone(), status, reason_code: reason_code.map(ToString::to_string), message, warnings }
+fn batch_item_for_plan(
+    object: &ObjectBatchPlannedObject,
+    status: ObjectBatchItemStatus,
+    reason_code: Option<&str>,
+    message: Option<String>,
+    warnings: Vec<String>,
+) -> ObjectBatchItemPayload {
+    ObjectBatchItemPayload {
+        ordinal: object.ordinal,
+        source: object.source.clone(),
+        read_source: object.read_source.as_str().to_string(),
+        home_provider: object.home_provider.as_str().to_string(),
+        destination: object.destination.clone(),
+        status,
+        reason_code: reason_code.map(ToString::to_string),
+        message,
+        warnings,
+    }
 }
 
-fn batch_error_from_blob(error: BlobError, object: &ObjectBatchPlannedObject) -> ObjectBatchItemPayload {
-    let reason_code = match error { BlobError::NotImplemented(_) => "provider_unsupported", BlobError::NotFound(_) => "source_missing", BlobError::Configuration(_) => "invalid_path", _ => "provider_error" };
+fn batch_error_from_blob(
+    error: BlobError,
+    object: &ObjectBatchPlannedObject,
+) -> ObjectBatchItemPayload {
+    let reason_code = match error {
+        BlobError::NotImplemented(_) => "provider_unsupported",
+        BlobError::NotFound(_) => "source_missing",
+        BlobError::Configuration(_) => "invalid_path",
+        _ => "provider_error",
+    };
     let message = error.to_string();
-    batch_item_for_plan(object, ObjectBatchItemStatus::Failed, Some(reason_code), Some(message), Vec::new())
+    batch_item_for_plan(
+        object,
+        ObjectBatchItemStatus::Failed,
+        Some(reason_code),
+        Some(message),
+        Vec::new(),
+    )
 }
 
 fn batch_counts(items: &[ObjectBatchItemPayload]) -> (usize, usize, usize, usize, usize, usize) {
     let mut counts = [0usize; 6];
     for item in items {
-        let index = match item.status { ObjectBatchItemStatus::Completed => 0, ObjectBatchItemStatus::AlreadyMissing => 1, ObjectBatchItemStatus::NoOp => 2, ObjectBatchItemStatus::Failed => 3, ObjectBatchItemStatus::StaleConflict => 4, ObjectBatchItemStatus::NotStarted => 5, _ => continue };
+        let index = match item.status {
+            ObjectBatchItemStatus::Completed => 0,
+            ObjectBatchItemStatus::AlreadyMissing => 1,
+            ObjectBatchItemStatus::NoOp => 2,
+            ObjectBatchItemStatus::Failed => 3,
+            ObjectBatchItemStatus::StaleConflict => 4,
+            ObjectBatchItemStatus::NotStarted => 5,
+            _ => continue,
+        };
         counts[index] += 1;
     }
-    (counts[0], counts[1], counts[2], counts[3], counts[4], counts[5])
+    (
+        counts[0], counts[1], counts[2], counts[3], counts[4], counts[5],
+    )
 }
 
 fn lookup_object_batch_ledger(
@@ -18086,7 +18267,9 @@ fn lookup_object_batch_ledger(
     let previous_len = control_plane.object_batch_ledger.len();
     prune_object_batch_ledger(&mut control_plane.object_batch_ledger, current_unix_ms());
     if control_plane.object_batch_ledger.len() != previous_len {
-        if let Err(error) = persist_control_plane_state(&state.config.control_plane_file, &control_plane) {
+        if let Err(error) =
+            persist_control_plane_state(&state.config.control_plane_file, &control_plane)
+        {
             return Err(ObjectBatchApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "batch_ledger_unavailable",
@@ -18098,9 +18281,20 @@ fn lookup_object_batch_ledger(
     Ok(control_plane.object_batch_ledger.get(batch_id).cloned())
 }
 
-fn persist_object_batch_ledger(state: &AppState, batch_id: &str, update: impl FnOnce(&mut ObjectBatchLedgerRecord)) -> Result<ObjectBatchLedgerRecord, ObjectBatchApiError> {
+fn persist_object_batch_ledger(
+    state: &AppState,
+    batch_id: &str,
+    update: impl FnOnce(&mut ObjectBatchLedgerRecord),
+) -> Result<ObjectBatchLedgerRecord, ObjectBatchApiError> {
     let mut control_plane = mutex_recover(state.control_plane.lock());
-    let Some(existing) = control_plane.object_batch_ledger.get(batch_id).cloned() else { return Err(ObjectBatchApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "batch_ledger_unavailable", "batch ledger reservation is missing", ObjectBatchAction::Move)); };
+    let Some(existing) = control_plane.object_batch_ledger.get(batch_id).cloned() else {
+        return Err(ObjectBatchApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "batch_ledger_unavailable",
+            "batch ledger reservation is missing",
+            ObjectBatchAction::Move,
+        ));
+    };
     let mut next = existing.clone();
     update(&mut next);
     next.updated_at_unix_ms = current_unix_ms();
@@ -18116,25 +18310,81 @@ fn persist_object_batch_ledger(state: &AppState, batch_id: &str, update: impl Fn
             next.action.unwrap_or(ObjectBatchAction::Move),
         ));
     }
-    control_plane.object_batch_ledger.insert(batch_id.to_string(), next.clone());
-    if let Err(error) = persist_control_plane_state(&state.config.control_plane_file, &control_plane) {
-        control_plane.object_batch_ledger.insert(batch_id.to_string(), existing);
-        return Err(ObjectBatchApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "batch_ledger_unavailable", format!("failed to persist batch ledger: {error}"), next.action.unwrap_or(ObjectBatchAction::Move)));
+    control_plane
+        .object_batch_ledger
+        .insert(batch_id.to_string(), next.clone());
+    if let Err(error) =
+        persist_control_plane_state(&state.config.control_plane_file, &control_plane)
+    {
+        control_plane
+            .object_batch_ledger
+            .insert(batch_id.to_string(), existing);
+        return Err(ObjectBatchApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "batch_ledger_unavailable",
+            format!("failed to persist batch ledger: {error}"),
+            next.action.unwrap_or(ObjectBatchAction::Move),
+        ));
     }
     Ok(next)
 }
 
-fn reserve_object_batch_ledger(state: &AppState, batch_id: &str, plan_id: &str, plan: &ObjectBatchPlanRecord, fingerprint: &str) -> Result<(), ObjectBatchApiError> {
+fn reserve_object_batch_ledger(
+    state: &AppState,
+    batch_id: &str,
+    plan_id: &str,
+    plan: &ObjectBatchPlanRecord,
+    fingerprint: &str,
+) -> Result<(), ObjectBatchApiError> {
     let mut control_plane = mutex_recover(state.control_plane.lock());
     prune_object_batch_ledger(&mut control_plane.object_batch_ledger, current_unix_ms());
-    if control_plane.object_batch_ledger.len() >= OBJECT_BATCH_LEDGER_LIMIT && !control_plane.object_batch_ledger.contains_key(batch_id) { return Err(ObjectBatchApiError::new(StatusCode::SERVICE_UNAVAILABLE, "batch_ledger_full", "batch ledger capacity is exhausted", plan.action)); }
-    control_plane.object_batch_ledger.insert(batch_id.to_string(), ObjectBatchLedgerRecord { updated_at_unix_ms: current_unix_ms(), plan_id: plan_id.to_string(), fingerprint: fingerprint.to_string(), state: ObjectBatchLedgerState::InProgress, action: Some(plan.action), objects: plan.objects.clone(), provider_call_started_at_unix_ms: None, results: Vec::new(), response: None, error: None, recovery: None });
-    if let Err(error) = persist_control_plane_state(&state.config.control_plane_file, &control_plane) { control_plane.object_batch_ledger.remove(batch_id); return Err(ObjectBatchApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "batch_ledger_unavailable", format!("failed to reserve batch ledger: {error}"), plan.action)); }
+    if control_plane.object_batch_ledger.len() >= OBJECT_BATCH_LEDGER_LIMIT
+        && !control_plane.object_batch_ledger.contains_key(batch_id)
+    {
+        return Err(ObjectBatchApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "batch_ledger_full",
+            "batch ledger capacity is exhausted",
+            plan.action,
+        ));
+    }
+    control_plane.object_batch_ledger.insert(
+        batch_id.to_string(),
+        ObjectBatchLedgerRecord {
+            updated_at_unix_ms: current_unix_ms(),
+            plan_id: plan_id.to_string(),
+            fingerprint: fingerprint.to_string(),
+            state: ObjectBatchLedgerState::InProgress,
+            action: Some(plan.action),
+            objects: plan.objects.clone(),
+            provider_call_started_at_unix_ms: None,
+            results: Vec::new(),
+            response: None,
+            error: None,
+            recovery: None,
+        },
+    );
+    if let Err(error) =
+        persist_control_plane_state(&state.config.control_plane_file, &control_plane)
+    {
+        control_plane.object_batch_ledger.remove(batch_id);
+        return Err(ObjectBatchApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "batch_ledger_unavailable",
+            format!("failed to reserve batch ledger: {error}"),
+            plan.action,
+        ));
+    }
     Ok(())
 }
 
-fn persist_object_batch_provider_marker(state: &AppState, batch_id: &str) -> Result<ObjectBatchLedgerRecord, ObjectBatchApiError> {
-    persist_object_batch_ledger(state, batch_id, |record| record.provider_call_started_at_unix_ms = Some(current_unix_ms()))
+fn persist_object_batch_provider_marker(
+    state: &AppState,
+    batch_id: &str,
+) -> Result<ObjectBatchLedgerRecord, ObjectBatchApiError> {
+    persist_object_batch_ledger(state, batch_id, |record| {
+        record.provider_call_started_at_unix_ms = Some(current_unix_ms())
+    })
 }
 
 fn persist_object_batch_completion(
@@ -18145,12 +18395,7 @@ fn persist_object_batch_completion(
     notes: Option<String>,
 ) -> Result<(), ObjectBatchApiError> {
     let primary_provider = runtime_topology(state).primary_provider;
-    let history_entry = object_batch_history_entry(
-        payload,
-        primary_provider,
-        ticket,
-        notes,
-    );
+    let history_entry = object_batch_history_entry(payload, primary_provider, ticket, notes);
     let mut control_plane = mutex_recover(state.control_plane.lock());
     let previous = control_plane.clone();
     let Some(record) = control_plane.object_batch_ledger.get_mut(batch_id) else {
@@ -18178,7 +18423,9 @@ fn persist_object_batch_completion(
             payload.action,
         ));
     }
-    if let Err(error) = persist_control_plane_state(&state.config.control_plane_file, &control_plane) {
+    if let Err(error) =
+        persist_control_plane_state(&state.config.control_plane_file, &control_plane)
+    {
         *control_plane = previous;
         return Err(ObjectBatchApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -18190,25 +18437,65 @@ fn persist_object_batch_completion(
     Ok(())
 }
 
-fn recover_payload_for_record(batch_id: &str, record: &ObjectBatchLedgerRecord) -> ObjectBatchRecoveryPayload {
-    let saved = record.results.iter().map(|item| item.ordinal).collect::<BTreeSet<_>>();
-    let unresolved_items = record.objects.iter().filter(|object| !saved.contains(&object.ordinal)).map(|object| ObjectBatchRecoveryItemPayload { ordinal: object.ordinal, source: object.source.clone(), destination: object.destination.clone(), reason_code: "recovery_required".to_string(), message: "Provider result was not durably recorded before restart.".to_string() }).collect::<Vec<_>>();
+fn recover_payload_for_record(
+    batch_id: &str,
+    record: &ObjectBatchLedgerRecord,
+) -> ObjectBatchRecoveryPayload {
+    let saved = record
+        .results
+        .iter()
+        .map(|item| item.ordinal)
+        .collect::<BTreeSet<_>>();
+    let unresolved_items = record
+        .objects
+        .iter()
+        .filter(|object| !saved.contains(&object.ordinal))
+        .map(|object| ObjectBatchRecoveryItemPayload {
+            ordinal: object.ordinal,
+            source: object.source.clone(),
+            destination: object.destination.clone(),
+            reason_code: "recovery_required".to_string(),
+            message: "Provider result was not durably recorded before restart.".to_string(),
+        })
+        .collect::<Vec<_>>();
     ObjectBatchRecoveryPayload { batch_id: batch_id.to_string(), action: record.action.unwrap_or(ObjectBatchAction::Move), state: "interrupted".to_string(), code: "batch_recovery_required".to_string(), requested: record.objects.len(), saved_count: record.results.len(), unresolved_count: unresolved_items.len(), saved_results: record.results.clone(), unresolved_items, non_atomic_warning: true, consistency_note: "The gateway cannot determine whether the in-flight provider call committed before restart.".to_string() }
 }
 
 fn recover_object_batch_ledger_records(ledger: &mut BTreeMap<String, ObjectBatchLedgerRecord>) {
     for (batch_id, record) in ledger.iter_mut() {
-        if record.state != ObjectBatchLedgerState::InProgress { continue; }
+        if record.state != ObjectBatchLedgerState::InProgress {
+            continue;
+        }
         if record.provider_call_started_at_unix_ms.is_none() {
             record.state = ObjectBatchLedgerState::Rejected;
-            record.error = Some(ObjectBatchPersistedError { status: StatusCode::CONFLICT.as_u16(), code: "batch_not_started".to_string(), message: "Batch was reserved but no provider call was started.".to_string(), action: record.action.unwrap_or(ObjectBatchAction::Move), batch_id: Some(batch_id.clone()), state: Some("rejected".to_string()), items: Vec::new(), retry_after_secs: None });
-        } else { record.state = ObjectBatchLedgerState::Interrupted; record.recovery = Some(recover_payload_for_record(batch_id, record)); }
+            record.error = Some(ObjectBatchPersistedError {
+                status: StatusCode::CONFLICT.as_u16(),
+                code: "batch_not_started".to_string(),
+                message: "Batch was reserved but no provider call was started.".to_string(),
+                action: record.action.unwrap_or(ObjectBatchAction::Move),
+                batch_id: Some(batch_id.clone()),
+                state: Some("rejected".to_string()),
+                items: Vec::new(),
+                retry_after_secs: None,
+            });
+        } else {
+            record.state = ObjectBatchLedgerState::Interrupted;
+            record.recovery = Some(recover_payload_for_record(batch_id, record));
+        }
         record.updated_at_unix_ms = current_unix_ms();
     }
 }
 
 #[cfg(test)]
-fn recover_object_batch_ledger(state: &AppState) { let mut control_plane = mutex_recover(state.control_plane.lock()); recover_object_batch_ledger_records(&mut control_plane.object_batch_ledger); if let Err(error) = persist_control_plane_state(&state.config.control_plane_file, &control_plane) { warn!(error = %error, "failed to persist recovered object batch ledger"); } }
+fn recover_object_batch_ledger(state: &AppState) {
+    let mut control_plane = mutex_recover(state.control_plane.lock());
+    recover_object_batch_ledger_records(&mut control_plane.object_batch_ledger);
+    if let Err(error) =
+        persist_control_plane_state(&state.config.control_plane_file, &control_plane)
+    {
+        warn!(error = %error, "failed to persist recovered object batch ledger");
+    }
+}
 
 fn persist_object_batch_rejection(
     state: &AppState,
@@ -18593,12 +18880,17 @@ async fn revalidate_object_batch_plan_item(
                 object,
                 ObjectBatchItemStatus::Unverifiable,
                 Some("destination_bucket_unverifiable"),
-                Some(format!("destination metadata could not be verified: {error}")),
+                Some(format!(
+                    "destination metadata could not be verified: {error}"
+                )),
                 Vec::new(),
             );
         }
     }
-    match backend.head_object(&destination.bucket, &destination.key).await {
+    match backend
+        .head_object(&destination.bucket, &destination.key)
+        .await
+    {
         Ok(_) => batch_item_for_plan(
             object,
             ObjectBatchItemStatus::Conflict,
@@ -18675,12 +18967,49 @@ async fn final_preflight_object_batch(
     Ok(items)
 }
 
-fn existing_object_batch_result(record: ObjectBatchLedgerRecord, batch_id: &str, fingerprint: &str) -> Result<ObjectBatchExecutePayload, ObjectBatchApiError> {
-    if record.fingerprint != fingerprint { return Err(ObjectBatchApiError::new(StatusCode::CONFLICT, "idempotency_key_reused", "idempotency key is already bound to a different batch request", record.action.unwrap_or(ObjectBatchAction::Move)).for_batch(batch_id, Some("rejected"))); }
+fn existing_object_batch_result(
+    record: ObjectBatchLedgerRecord,
+    batch_id: &str,
+    fingerprint: &str,
+) -> Result<ObjectBatchExecutePayload, ObjectBatchApiError> {
+    if record.fingerprint != fingerprint {
+        return Err(ObjectBatchApiError::new(
+            StatusCode::CONFLICT,
+            "idempotency_key_reused",
+            "idempotency key is already bound to a different batch request",
+            record.action.unwrap_or(ObjectBatchAction::Move),
+        )
+        .for_batch(batch_id, Some("rejected")));
+    }
     match record.state {
-        ObjectBatchLedgerState::Completed => record.response.ok_or_else(|| ObjectBatchApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "batch_ledger_unavailable", "completed batch response is missing", record.action.unwrap_or(ObjectBatchAction::Move))),
-        ObjectBatchLedgerState::Rejected => Err(record.error.as_ref().map(ObjectBatchApiError::from_persisted).unwrap_or_else(|| ObjectBatchApiError::new(StatusCode::CONFLICT, "batch_not_started", "batch was rejected before provider execution", record.action.unwrap_or(ObjectBatchAction::Move)))),
-        ObjectBatchLedgerState::InProgress => Err(ObjectBatchApiError::new(StatusCode::CONFLICT, "batch_in_progress", "batch execution is already in progress", record.action.unwrap_or(ObjectBatchAction::Move)).for_batch(batch_id, Some("in_progress")).retry_after(5)),
+        ObjectBatchLedgerState::Completed => record.response.ok_or_else(|| {
+            ObjectBatchApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "batch_ledger_unavailable",
+                "completed batch response is missing",
+                record.action.unwrap_or(ObjectBatchAction::Move),
+            )
+        }),
+        ObjectBatchLedgerState::Rejected => Err(record
+            .error
+            .as_ref()
+            .map(ObjectBatchApiError::from_persisted)
+            .unwrap_or_else(|| {
+                ObjectBatchApiError::new(
+                    StatusCode::CONFLICT,
+                    "batch_not_started",
+                    "batch was rejected before provider execution",
+                    record.action.unwrap_or(ObjectBatchAction::Move),
+                )
+            })),
+        ObjectBatchLedgerState::InProgress => Err(ObjectBatchApiError::new(
+            StatusCode::CONFLICT,
+            "batch_in_progress",
+            "batch execution is already in progress",
+            record.action.unwrap_or(ObjectBatchAction::Move),
+        )
+        .for_batch(batch_id, Some("in_progress"))
+        .retry_after(5)),
         ObjectBatchLedgerState::Interrupted => {
             let recovery = record
                 .recovery
@@ -18691,7 +19020,9 @@ fn existing_object_batch_result(record: ObjectBatchLedgerRecord, batch_id: &str,
                 .as_ref()
                 .filter(|error| error.code == "batch_recovery_required")
                 .map(|error| error.message.clone())
-                .unwrap_or_else(|| "batch execution was interrupted and must be reviewed".to_string());
+                .unwrap_or_else(|| {
+                    "batch execution was interrupted and must be reviewed".to_string()
+                });
             Err(ObjectBatchApiError::new(
                 StatusCode::CONFLICT,
                 "batch_recovery_required",
@@ -18704,19 +19035,69 @@ fn existing_object_batch_result(record: ObjectBatchLedgerRecord, batch_id: &str,
     }
 }
 
-async fn execute_object_batch_request(state: &AppState, principal: AdminAuthenticatedPrincipal, input: ObjectBatchExecuteInput) -> Result<ObjectBatchExecutePayload, ObjectBatchApiError> {
-    if !canonical_lowercase_uuid_v4(&input.batch_id) { return Err(ObjectBatchApiError::new(StatusCode::BAD_REQUEST, "invalid_path", "batch_id must be a canonical lowercase UUID v4", ObjectBatchAction::Move)); }
+async fn execute_object_batch_request(
+    state: &AppState,
+    principal: AdminAuthenticatedPrincipal,
+    input: ObjectBatchExecuteInput,
+) -> Result<ObjectBatchExecutePayload, ObjectBatchApiError> {
+    if !canonical_lowercase_uuid_v4(&input.batch_id) {
+        return Err(ObjectBatchApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "batch_id must be a canonical lowercase UUID v4",
+            ObjectBatchAction::Move,
+        ));
+    }
     let fingerprint = object_batch_fingerprint(&principal, &input);
-    if let Some(record) = lookup_object_batch_ledger(state, &input.batch_id)? { return existing_object_batch_result(record, &input.batch_id, &fingerprint); }
-    let guard = timeout(Duration::from_secs(5), state.object_mutation_lock.lock()).await.map_err(|_| ObjectBatchApiError::new(StatusCode::CONFLICT, "batch_busy", "object mutation lock timed out", ObjectBatchAction::Move).retry_after(5))?;
-    if let Some(record) = lookup_object_batch_ledger(state, &input.batch_id)? { drop(guard); return existing_object_batch_result(record, &input.batch_id, &fingerprint); }
-    let plan = { let runtime = mutex_recover(state.object_batch_runtime.lock()); runtime.plans.get(&input.plan_id).cloned() }.ok_or_else(|| ObjectBatchApiError::new(StatusCode::CONFLICT, "plan_expired", "batch plan is missing or expired", ObjectBatchAction::Move))?;
-    final_preflight_object_batch(state, &plan).await.map_err(|error| ObjectBatchApiError::from_preview(error, &input.batch_id))?;
+    if let Some(record) = lookup_object_batch_ledger(state, &input.batch_id)? {
+        return existing_object_batch_result(record, &input.batch_id, &fingerprint);
+    }
+    let guard = timeout(Duration::from_secs(5), state.object_mutation_lock.lock())
+        .await
+        .map_err(|_| {
+            ObjectBatchApiError::new(
+                StatusCode::CONFLICT,
+                "batch_busy",
+                "object mutation lock timed out",
+                ObjectBatchAction::Move,
+            )
+            .retry_after(5)
+        })?;
+    if let Some(record) = lookup_object_batch_ledger(state, &input.batch_id)? {
+        drop(guard);
+        return existing_object_batch_result(record, &input.batch_id, &fingerprint);
+    }
+    let plan = {
+        let runtime = mutex_recover(state.object_batch_runtime.lock());
+        runtime.plans.get(&input.plan_id).cloned()
+    }
+    .ok_or_else(|| {
+        ObjectBatchApiError::new(
+            StatusCode::CONFLICT,
+            "plan_expired",
+            "batch plan is missing or expired",
+            ObjectBatchAction::Move,
+        )
+    })?;
+    final_preflight_object_batch(state, &plan)
+        .await
+        .map_err(|error| ObjectBatchApiError::from_preview(error, &input.batch_id))?;
     reserve_object_batch_ledger(state, &input.batch_id, &input.plan_id, &plan, &fingerprint)?;
-    let operator_label = input.operator.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(|value| value.chars().take(256).collect::<String>());
+    let operator_label = input
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(256).collect::<String>());
     let mut results = Vec::with_capacity(plan.objects.len());
     let mut provider_marker_persisted = false;
-    let mut ordered = plan.objects.clone(); ordered.sort_by(|left, right| left.source.bucket.cmp(&right.source.bucket).then_with(|| left.source.key.cmp(&right.source.key)));
+    let mut ordered = plan.objects.clone();
+    ordered.sort_by(|left, right| {
+        left.source
+            .bucket
+            .cmp(&right.source.bucket)
+            .then_with(|| left.source.key.cmp(&right.source.key))
+    });
     for object in ordered {
         let mut revalidated = revalidate_object_batch_plan_item(state, &plan, &object).await;
         let late_conflict = object_batch_item_blocks_execution(&revalidated);
@@ -18728,7 +19109,13 @@ async fn execute_object_batch_request(state: &AppState, principal: AdminAuthenti
         }
         let result = match revalidated.status {
             ObjectBatchItemStatus::AlreadyMissing => {
-                let action = batch_action_input(&plan, &object, operator_label.clone(), input.ticket.clone(), input.notes.clone());
+                let action = batch_action_input(
+                    &plan,
+                    &object,
+                    operator_label.clone(),
+                    input.ticket.clone(),
+                    input.notes.clone(),
+                );
                 match execute_object_action_core_with_options(
                     state,
                     &action,
@@ -18738,16 +19125,37 @@ async fn execute_object_batch_request(state: &AppState, principal: AdminAuthenti
                 )
                 .await
                 {
-                    Ok(outcome) => batch_item_for_plan(&object, ObjectBatchItemStatus::AlreadyMissing, Some("source_missing"), Some("source object is already missing; gateway metadata cleanup completed".to_string()), outcome.warnings),
+                    Ok(outcome) => batch_item_for_plan(
+                        &object,
+                        ObjectBatchItemStatus::AlreadyMissing,
+                        Some("source_missing"),
+                        Some(
+                            "source object is already missing; gateway metadata cleanup completed"
+                                .to_string(),
+                        ),
+                        outcome.warnings,
+                    ),
                     Err(error) => batch_error_from_blob(error, &object),
                 }
             }
             ObjectBatchItemStatus::NoOp => revalidated,
             ObjectBatchItemStatus::Ready => {
                 if !provider_marker_persisted {
-                    if let Err(error) = persist_object_batch_provider_marker(state, &input.batch_id) {
-                        let rejected = ObjectBatchApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "batch_ledger_unavailable", error.message, plan.action).for_batch(&input.batch_id, Some("rejected"));
-                        match persist_object_batch_rejection(state, &input.batch_id, &rejected, &results) {
+                    if let Err(error) = persist_object_batch_provider_marker(state, &input.batch_id)
+                    {
+                        let rejected = ObjectBatchApiError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "batch_ledger_unavailable",
+                            error.message,
+                            plan.action,
+                        )
+                        .for_batch(&input.batch_id, Some("rejected"));
+                        match persist_object_batch_rejection(
+                            state,
+                            &input.batch_id,
+                            &rejected,
+                            &results,
+                        ) {
                             Ok(saved_error) => return Err(saved_error),
                             Err(persist_error) => {
                                 return Err(persist_error);
@@ -18756,25 +19164,80 @@ async fn execute_object_batch_request(state: &AppState, principal: AdminAuthenti
                     }
                     provider_marker_persisted = true;
                 }
-                let action = batch_action_input(&plan, &object, operator_label.clone(), input.ticket.clone(), input.notes.clone());
-                match execute_object_action_core(state, &action).await { Ok(outcome) => batch_item_for_plan(&object, ObjectBatchItemStatus::Completed, None, None, outcome.warnings), Err(error) => batch_error_from_blob(error, &object) }
+                let action = batch_action_input(
+                    &plan,
+                    &object,
+                    operator_label.clone(),
+                    input.ticket.clone(),
+                    input.notes.clone(),
+                );
+                match execute_object_action_core(state, &action).await {
+                    Ok(outcome) => batch_item_for_plan(
+                        &object,
+                        ObjectBatchItemStatus::Completed,
+                        None,
+                        None,
+                        outcome.warnings,
+                    ),
+                    Err(error) => batch_error_from_blob(error, &object),
+                }
             }
             _ => revalidated,
         };
-        results.push(result.clone()); results.sort_by_key(|item| item.ordinal);
-        if let Err(error) = persist_object_batch_ledger(state, &input.batch_id, |record| record.results = results.clone()) {
-            return match persist_object_batch_interruption(state, &input.batch_id, &results, None, None) {
-                Ok(recovery) => Err(object_batch_recovery_error(plan.action, &input.batch_id, error.message, recovery)),
+        results.push(result.clone());
+        results.sort_by_key(|item| item.ordinal);
+        if let Err(error) = persist_object_batch_ledger(state, &input.batch_id, |record| {
+            record.results = results.clone()
+        }) {
+            return match persist_object_batch_interruption(
+                state,
+                &input.batch_id,
+                &results,
+                None,
+                None,
+            ) {
+                Ok(recovery) => Err(object_batch_recovery_error(
+                    plan.action,
+                    &input.batch_id,
+                    error.message,
+                    recovery,
+                )),
                 Err(interruption_error) => Err(interruption_error),
             };
         }
         if result.status == ObjectBatchItemStatus::Failed || late_conflict {
-            let remaining = plan.objects.iter().filter(|candidate| !results.iter().any(|item| item.ordinal == candidate.ordinal)).cloned().collect::<Vec<_>>();
-            for object in remaining { results.push(batch_item_for_plan(&object, ObjectBatchItemStatus::NotStarted, Some("not_started"), Some("Batch stopped after an earlier item failed.".to_string()), Vec::new())); }
+            let remaining = plan
+                .objects
+                .iter()
+                .filter(|candidate| !results.iter().any(|item| item.ordinal == candidate.ordinal))
+                .cloned()
+                .collect::<Vec<_>>();
+            for object in remaining {
+                results.push(batch_item_for_plan(
+                    &object,
+                    ObjectBatchItemStatus::NotStarted,
+                    Some("not_started"),
+                    Some("Batch stopped after an earlier item failed.".to_string()),
+                    Vec::new(),
+                ));
+            }
             results.sort_by_key(|item| item.ordinal);
-            if let Err(error) = persist_object_batch_ledger(state, &input.batch_id, |record| record.results = results.clone()) {
-                return match persist_object_batch_interruption(state, &input.batch_id, &results, None, Some(&error.message)) {
-                    Ok(recovery) => Err(object_batch_recovery_error(plan.action, &input.batch_id, error.message, recovery)),
+            if let Err(error) = persist_object_batch_ledger(state, &input.batch_id, |record| {
+                record.results = results.clone()
+            }) {
+                return match persist_object_batch_interruption(
+                    state,
+                    &input.batch_id,
+                    &results,
+                    None,
+                    Some(&error.message),
+                ) {
+                    Ok(recovery) => Err(object_batch_recovery_error(
+                        plan.action,
+                        &input.batch_id,
+                        error.message,
+                        recovery,
+                    )),
                     Err(interruption_error) => Err(interruption_error),
                 };
             }
@@ -18782,11 +19245,40 @@ async fn execute_object_batch_request(state: &AppState, principal: AdminAuthenti
         }
     }
     results.sort_by_key(|item| item.ordinal);
-    let (completed, already_missing, no_op, failed, stale_conflict, not_started) = batch_counts(&results);
-    let payload = ObjectBatchExecutePayload { batch_id: input.batch_id.clone(), action: plan.action, authenticated_principal: principal.0, operator_label, requested: plan.objects.len(), completed, already_missing, no_op, failed, stale_conflict, not_started, non_atomic_warning: true, consistency_note: "External writers are outside the gateway mutation lock.".to_string(), results: results.clone() };
-    if let Err(error) = persist_object_batch_completion(state, &input.batch_id, &payload, input.ticket, input.notes) {
-        return match persist_object_batch_interruption(state, &input.batch_id, &results, None, Some(&error.message)) {
-            Ok(recovery) => Err(object_batch_recovery_error(plan.action, &input.batch_id, error.message, recovery)),
+    let (completed, already_missing, no_op, failed, stale_conflict, not_started) =
+        batch_counts(&results);
+    let payload = ObjectBatchExecutePayload {
+        batch_id: input.batch_id.clone(),
+        action: plan.action,
+        authenticated_principal: principal.0,
+        operator_label,
+        requested: plan.objects.len(),
+        completed,
+        already_missing,
+        no_op,
+        failed,
+        stale_conflict,
+        not_started,
+        non_atomic_warning: true,
+        consistency_note: "External writers are outside the gateway mutation lock.".to_string(),
+        results: results.clone(),
+    };
+    if let Err(error) =
+        persist_object_batch_completion(state, &input.batch_id, &payload, input.ticket, input.notes)
+    {
+        return match persist_object_batch_interruption(
+            state,
+            &input.batch_id,
+            &results,
+            None,
+            Some(&error.message),
+        ) {
+            Ok(recovery) => Err(object_batch_recovery_error(
+                plan.action,
+                &input.batch_id,
+                error.message,
+                recovery,
+            )),
             Err(interruption_error) => Err(interruption_error),
         };
     }
@@ -18794,11 +19286,39 @@ async fn execute_object_batch_request(state: &AppState, principal: AdminAuthenti
     Ok(payload)
 }
 
-async fn execute_object_batch(State(state): State<AppState>, headers: HeaderMap, Extension(principal): Extension<AdminAuthenticatedPrincipal>, Json(input): Json<ObjectBatchExecuteInput>) -> Result<Json<ObjectBatchExecutePayload>, ObjectBatchApiError> {
-    let raw = headers.get("idempotency-key").ok_or_else(|| ObjectBatchApiError::new(StatusCode::BAD_REQUEST, "invalid_path", "Idempotency-Key header is required", ObjectBatchAction::Move))?;
-    let key = raw.to_str().map_err(|_| ObjectBatchApiError::new(StatusCode::BAD_REQUEST, "invalid_path", "Idempotency-Key header is invalid", ObjectBatchAction::Move))?;
-    if key != input.batch_id || !canonical_lowercase_uuid_v4(key) { return Err(ObjectBatchApiError::new(StatusCode::BAD_REQUEST, "invalid_path", "Idempotency-Key must exactly equal batch_id and be a canonical lowercase UUID v4", ObjectBatchAction::Move)); }
-    execute_object_batch_request(&state, principal, input).await.map(Json)
+async fn execute_object_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(principal): Extension<AdminAuthenticatedPrincipal>,
+    Json(input): Json<ObjectBatchExecuteInput>,
+) -> Result<Json<ObjectBatchExecutePayload>, ObjectBatchApiError> {
+    let raw = headers.get("idempotency-key").ok_or_else(|| {
+        ObjectBatchApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Idempotency-Key header is required",
+            ObjectBatchAction::Move,
+        )
+    })?;
+    let key = raw.to_str().map_err(|_| {
+        ObjectBatchApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Idempotency-Key header is invalid",
+            ObjectBatchAction::Move,
+        )
+    })?;
+    if key != input.batch_id || !canonical_lowercase_uuid_v4(key) {
+        return Err(ObjectBatchApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "Idempotency-Key must exactly equal batch_id and be a canonical lowercase UUID v4",
+            ObjectBatchAction::Move,
+        ));
+    }
+    execute_object_batch_request(&state, principal, input)
+        .await
+        .map(Json)
 }
 
 fn object_batch_history_entry(
@@ -18816,12 +19336,13 @@ fn object_batch_history_entry(
         }
         .to_string(),
         description: format!("execute {} object batch", payload.requested),
-        outcome: if payload.failed == 0 && payload.stale_conflict == 0 && payload.not_started == 0 {
-            "success"
-        } else {
-            "failed"
-        }
-        .to_string(),
+        outcome:
+            if payload.failed == 0 && payload.stale_conflict == 0 && payload.not_started == 0 {
+                "success"
+            } else {
+                "failed"
+            }
+            .to_string(),
         message: payload.consistency_note.clone(),
         operator: payload.operator_label.clone(),
         ticket,
@@ -19054,7 +19575,8 @@ async fn execute_object_action_core_with_options(
                 &key,
                 "object action delete",
             )
-            .await {
+            .await
+            {
                 warnings.push(warning);
             }
             Ok(())
@@ -19142,60 +19664,69 @@ async fn execute_object_action_core_with_options(
                         new_key: new_key.clone(),
                     })
                     .await
-.map_err(|error| {
-                let _rollback_error = match previous_target_placement {
-                    Some((provider, updated_at_unix_ms)) => {
-                        state.metadata_store
-                            .upsert_object_placement(
-                                provider.as_str(),
+                    .map_err(|error| {
+                        let _rollback_error = match previous_target_placement {
+                            Some((provider, updated_at_unix_ms)) => state
+                                .metadata_store
+                                .upsert_object_placement(
+                                    provider.as_str(),
+                                    &bucket,
+                                    &new_key,
+                                    updated_at_unix_ms,
+                                )
+                                .map_err(|rollback_error| {
+                                    error!(
+                                        ?rollback_error,
+                                        "rollback upsert_object_placement failed"
+                                    );
+                                    BlobError::Upstream(format!(
+                                        "rollback upsert failed: {rollback_error}"
+                                    ))
+                                }),
+                            None => {
+                                delete_persisted_object_home_provider(&state, &bucket, &new_key)
+                                    .map_err(|rollback_error| {
+                                        error!(
+                                            ?rollback_error,
+                                            "rollback delete_persisted_object_home_provider failed"
+                                        );
+                                        rollback_error
+                                    })
+                            }
+                        };
+                        let _ = match previous_target_protection_plan {
+                            Some(previous) => persist_object_protection_plan(
+                                &state,
                                 &bucket,
                                 &new_key,
-                                updated_at_unix_ms,
+                                &previous.sync_targets,
+                                &previous.fallback_read_order,
+                                previous.updated_at_unix_ms,
                             )
                             .map_err(|rollback_error| {
-                                error!(?rollback_error, "rollback upsert_object_placement failed");
-                                BlobError::Upstream(format!("rollback upsert failed: {rollback_error}"))
-                            })
-                    }
-                    None => {
-                        delete_persisted_object_home_provider(&state, &bucket, &new_key)
-                            .map_err(|rollback_error| {
-                                error!(?rollback_error, "rollback delete_persisted_object_home_provider failed");
+                                error!(
+                                    ?rollback_error,
+                                    "rollback persist_object_protection_plan failed"
+                                );
                                 rollback_error
-                            })
-                    }
-                };
-                let _ = match previous_target_protection_plan {
-                    Some(previous) => {
-                        persist_object_protection_plan(
+                            }),
+                            None => delete_object_protection_plan(&state, &bucket, &new_key)
+                                .map_err(|rollback_error| {
+                                    error!(
+                                        ?rollback_error,
+                                        "rollback delete_object_protection_plan failed"
+                                    );
+                                    rollback_error
+                                }),
+                        };
+                        restore_logical_object_record(
                             &state,
+                            previous_target_logical.clone(),
                             &bucket,
                             &new_key,
-                            &previous.sync_targets,
-                            &previous.fallback_read_order,
-                            previous.updated_at_unix_ms,
-                        )
-                        .map_err(|rollback_error| {
-                            error!(?rollback_error, "rollback persist_object_protection_plan failed");
-                            rollback_error
-                        })
-                    }
-                    None => {
-                        delete_object_protection_plan(&state, &bucket, &new_key)
-                            .map_err(|rollback_error| {
-                                error!(?rollback_error, "rollback delete_object_protection_plan failed");
-                                rollback_error
-                            })
-                    }
-                };
-                restore_logical_object_record(
-                    &state,
-                    previous_target_logical.clone(),
-                    &bucket,
-                    &new_key,
-                );
-                error
-            })?;
+                        );
+                        error
+                    })?;
                 if let Err(error) = delete_persisted_object_home_provider(&state, &bucket, &key) {
                     let rollback_note = rollback_rename_after_failure_with_note(
                         &state,
@@ -19425,7 +19956,8 @@ async fn execute_object_action_core_with_options(
                     &new_key,
                     "object action rename destination",
                 )
-                .await {
+                .await
+                {
                     warnings.push(warning);
                 }
                 if let Some(warning) = mark_gateway_write_ahead_log_committed_or_warn(
@@ -19435,7 +19967,8 @@ async fn execute_object_action_core_with_options(
                     &key,
                     "object action rename source delete",
                 )
-                .await {
+                .await
+                {
                     warnings.push(warning);
                 }
                 Ok(())
@@ -19674,7 +20207,8 @@ async fn execute_object_action_core_with_options(
                 &destination_key,
                 "object action copy destination",
             )
-            .await {
+            .await
+            {
                 warnings.push(warning);
             }
             Ok(())
@@ -20076,7 +20610,8 @@ async fn execute_object_action_core_with_options(
                     &destination_key,
                     "object action move destination",
                 )
-                .await {
+                .await
+                {
                     warnings.push(warning);
                 }
                 if let Some(warning) = mark_gateway_write_ahead_log_committed_or_warn(
@@ -20086,7 +20621,8 @@ async fn execute_object_action_core_with_options(
                     &source_key,
                     "object action move source delete",
                 )
-                .await {
+                .await
+                {
                     warnings.push(warning);
                 }
                 Ok(())
@@ -22291,15 +22827,14 @@ fn restore_previous_object_write_state(
 ) -> Result<(), BlobError> {
     match previous_placement {
         Some((provider, updated_at_unix_ms)) => {
-            state.metadata_store
-                .upsert_object_placement(
-                    provider.as_str(),
-                    bucket,
-                    key,
-                    updated_at_unix_ms,
-                )
+            state
+                .metadata_store
+                .upsert_object_placement(provider.as_str(), bucket, key, updated_at_unix_ms)
                 .map_err(|error| {
-                    error!(?error, "restore_previous_object_write_state upsert_object_placement failed");
+                    error!(
+                        ?error,
+                        "restore_previous_object_write_state upsert_object_placement failed"
+                    );
                     BlobError::Upstream(format!("failed to restore object placement: {error}"))
                 })?;
         }
@@ -22458,9 +22993,7 @@ fn persisted_home_providers_for_bucket(
     Ok(providers)
 }
 
-fn current_primary_backend(
-    state: &AppState,
-) -> Result<(ProviderId, DynBackend, u64), BlobError> {
+fn current_primary_backend(state: &AppState) -> Result<(ProviderId, DynBackend, u64), BlobError> {
     let topology = runtime_topology(state);
     let provider = topology.primary_provider;
     let (backend, credential_generation) = backend_with_generation_for_provider(state, provider)?;
@@ -24989,8 +25522,23 @@ struct ObjectBatchApiError {
 }
 
 impl ObjectBatchApiError {
-    fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>, action: ObjectBatchAction) -> Self {
-        Self { status, code: code.into(), message: message.into(), action, batch_id: None, state: None, items: Vec::new(), retry_after_secs: None, recovery: None }
+    fn new(
+        status: StatusCode,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        action: ObjectBatchAction,
+    ) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            action,
+            batch_id: None,
+            state: None,
+            items: Vec::new(),
+            retry_after_secs: None,
+            recovery: None,
+        }
     }
 
     fn for_batch(mut self, batch_id: &str, state: Option<&str>) -> Self {
@@ -25021,22 +25569,57 @@ impl ObjectBatchApiError {
     }
 
     fn persisted(&self) -> ObjectBatchPersistedError {
-        ObjectBatchPersistedError { status: self.status.as_u16(), code: self.code.clone(), message: self.message.clone(), action: self.action, batch_id: self.batch_id.clone(), state: self.state.clone(), items: self.items.clone(), retry_after_secs: self.retry_after_secs }
+        ObjectBatchPersistedError {
+            status: self.status.as_u16(),
+            code: self.code.clone(),
+            message: self.message.clone(),
+            action: self.action,
+            batch_id: self.batch_id.clone(),
+            state: self.state.clone(),
+            items: self.items.clone(),
+            retry_after_secs: self.retry_after_secs,
+        }
     }
 
     fn from_persisted(error: &ObjectBatchPersistedError) -> Self {
-        Self { status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code: error.code.clone(), message: error.message.clone(), action: error.action, batch_id: error.batch_id.clone(), state: error.state.clone(), items: error.items.clone(), retry_after_secs: error.retry_after_secs, recovery: None }
+        Self {
+            status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            code: error.code.clone(),
+            message: error.message.clone(),
+            action: error.action,
+            batch_id: error.batch_id.clone(),
+            state: error.state.clone(),
+            items: error.items.clone(),
+            retry_after_secs: error.retry_after_secs,
+            recovery: None,
+        }
     }
 }
 
 impl IntoResponse for ObjectBatchApiError {
     fn into_response(self) -> Response {
-        log_gateway_error_response(self.status, "object_batch", Some(self.code.as_str()), &self.message);
+        log_gateway_error_response(
+            self.status,
+            "object_batch",
+            Some(self.code.as_str()),
+            &self.message,
+        );
         let retry_after_secs = self.retry_after_secs;
         let mut response = if let Some(recovery) = self.recovery {
             (self.status, Json(recovery)).into_response()
         } else {
-            (self.status, Json(ObjectBatchErrorPayload { batch_id: self.batch_id, state: self.state, code: self.code, message: self.message, action: self.action, items: self.items })).into_response()
+            (
+                self.status,
+                Json(ObjectBatchErrorPayload {
+                    batch_id: self.batch_id,
+                    state: self.state,
+                    code: self.code,
+                    message: self.message,
+                    action: self.action,
+                    items: self.items,
+                }),
+            )
+                .into_response()
         };
         if let Some(seconds) = retry_after_secs {
             if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
@@ -27774,8 +28357,7 @@ async fn list_bucket_objects_for_delimited_listing(
 async fn list_containers_with_fallback(
     state: &AppState,
 ) -> Result<ReadResult<Vec<blob_core::ContainerInfo>>, BlobError> {
-    let (primary_provider, primary_backend, primary_generation) =
-        current_primary_backend(state)?;
+    let (primary_provider, primary_backend, primary_generation) = current_primary_backend(state)?;
     let mut first_non_not_found = None;
 
     match primary_backend.list_containers().await {
@@ -27906,8 +28488,7 @@ async fn resolve_bucket_read_backend(
     state: &AppState,
     bucket: &str,
 ) -> Result<ResolvedReadBackend, BlobError> {
-    let (primary_provider, primary_backend, primary_generation) =
-        current_primary_backend(state)?;
+    let (primary_provider, primary_backend, primary_generation) = current_primary_backend(state)?;
     let mut first_non_not_found = None;
 
     match primary_backend.head_container(bucket).await {
@@ -28038,8 +28619,7 @@ async fn resolve_object_read(
         }
     }
 
-    let (primary_provider, primary_backend, primary_generation) =
-        current_primary_backend(state)?;
+    let (primary_provider, primary_backend, primary_generation) = current_primary_backend(state)?;
     let mut first_non_not_found = None;
     let mut deleted_on_fallback = false;
 
@@ -28524,11 +29104,7 @@ async fn ensure_job_is_current(
     job: &replication_engine::ReplicationJob,
 ) -> Result<(), ReplicationFailure> {
     let latest = state
-        .latest_job_for_object_offload(
-            &job.target,
-            &job.object.bucket,
-            &job.object.key,
-        )
+        .latest_job_for_object_offload(&job.target, &job.object.bucket, &job.object.key)
         .await
         .map_err(|error| {
             ReplicationFailure::retryable(format!(
@@ -32133,8 +32709,12 @@ fn merge_provider_credential_input_with_existing(
         family_quota_min_free: input.family_quota_min_free,
         family_quota_max_used: input.family_quota_max_used,
         browser_profile: input.browser_profile,
-        capture_cdp_endpoint_url: input.capture_cdp_endpoint_url.or(existing.capture_cdp_endpoint_url),
-        capture_cdp_target_selector: input.capture_cdp_target_selector.or(existing.capture_cdp_target_selector),
+        capture_cdp_endpoint_url: input
+            .capture_cdp_endpoint_url
+            .or(existing.capture_cdp_endpoint_url),
+        capture_cdp_target_selector: input
+            .capture_cdp_target_selector
+            .or(existing.capture_cdp_target_selector),
         credential_generation: existing.credential_generation,
     }
     .normalize()
@@ -34779,18 +35359,24 @@ fn env_u64(key: &str, default: u64) -> u64 {
     env::var(key)
         .ok()
         .and_then(|value| {
-            value.parse().map_err(|_| {
-                warn!(%key, %value, "failed to parse env var as u64, using default");
-            }).ok()
+            value
+                .parse()
+                .map_err(|_| {
+                    warn!(%key, %value, "failed to parse env var as u64, using default");
+                })
+                .ok()
         })
         .unwrap_or(default)
 }
 
 fn env_opt_u64(key: &str) -> Option<u64> {
     env_opt(key).and_then(|value| {
-        value.parse().map_err(|_| {
-            warn!(%key, %value, "failed to parse env var as optional u64, ignoring");
-        }).ok()
+        value
+            .parse()
+            .map_err(|_| {
+                warn!(%key, %value, "failed to parse env var as optional u64, ignoring");
+            })
+            .ok()
     })
 }
 
@@ -34807,9 +35393,12 @@ fn env_usize(key: &str, default: usize) -> usize {
     env::var(key)
         .ok()
         .and_then(|value| {
-            value.parse().map_err(|_| {
-                warn!(%key, %value, "failed to parse env var as usize, using default");
-            }).ok()
+            value
+                .parse()
+                .map_err(|_| {
+                    warn!(%key, %value, "failed to parse env var as usize, using default");
+                })
+                .ok()
         })
         .unwrap_or(default)
 }
@@ -36390,7 +36979,13 @@ fn restore_copy_destination_metadata(
     previous_logical: Option<LogicalObjectRecord>,
     previous_protection_plan: Option<PersistedObjectProtectionPlan>,
 ) {
-    let _ = restore_previous_object_write_state(state, bucket, key, previous_placement, previous_logical);
+    let _ = restore_previous_object_write_state(
+        state,
+        bucket,
+        key,
+        previous_placement,
+        previous_logical,
+    );
     match previous_protection_plan {
         Some(previous) => {
             let _ = persist_object_protection_plan(
@@ -36600,7 +37195,8 @@ async fn restore_previous_put_remote_bytes(
     previous_remote_snapshot: &mut Option<ExistingCopyDestinationRemoteSnapshot>,
 ) -> String {
     let Some(snapshot) = previous_remote_snapshot.take() else {
-        return "previous remote bytes were unavailable so the overwrite was not recoverable".to_string();
+        return "previous remote bytes were unavailable so the overwrite was not recoverable"
+            .to_string();
     };
     match backend
         .put_object(PutObjectRequest {
@@ -36779,13 +37375,8 @@ async fn execute_put_upload(
         .as_ref()
         .is_some_and(|(provider, _)| *provider == home_provider)
     {
-        match spool_existing_copy_destination_remote_snapshot(
-            state,
-            &home_backend,
-            &bucket,
-            &key,
-        )
-        .await
+        match spool_existing_copy_destination_remote_snapshot(state, &home_backend, &bucket, &key)
+            .await
         {
             Ok(Some(snapshot)) => Some(snapshot),
             Ok(None) => None,
@@ -38004,8 +38595,9 @@ static PUT_OBJECT_REPLICATION_ENQUEUE_FAILURES_REMAINING: std::sync::OnceLock<
     Mutex<HashMap<String, u32>>,
 > = std::sync::OnceLock::new();
 #[cfg(test)]
-static POST_PUT_LOGICAL_OBJECT_PERSIST_FAILURES_REMAINING: std::sync::OnceLock<Mutex<HashMap<String, u32>>> =
-    std::sync::OnceLock::new();
+static POST_PUT_LOGICAL_OBJECT_PERSIST_FAILURES_REMAINING: std::sync::OnceLock<
+    Mutex<HashMap<String, u32>>,
+> = std::sync::OnceLock::new();
 #[cfg(test)]
 static OBJECT_PROTECTION_PLAN_PERSIST_FAILURES_REMAINING: std::sync::OnceLock<
     Mutex<HashMap<String, u32>>,
@@ -38013,8 +38605,9 @@ static OBJECT_PROTECTION_PLAN_PERSIST_FAILURES_REMAINING: std::sync::OnceLock<
 #[cfg(test)]
 static WAL_COMMIT_FAILURES_REMAINING: std::sync::OnceLock<Mutex<u32>> = std::sync::OnceLock::new();
 #[cfg(test)]
-static BATCH_PROVIDER_MARKER_PERSIST_FAILURES_REMAINING: std::sync::OnceLock<Mutex<HashMap<String, u32>>> =
-    std::sync::OnceLock::new();
+static BATCH_PROVIDER_MARKER_PERSIST_FAILURES_REMAINING: std::sync::OnceLock<
+    Mutex<HashMap<String, u32>>,
+> = std::sync::OnceLock::new();
 #[cfg(test)]
 static BATCH_FINALIZE_PERSIST_FAILURES_REMAINING: std::sync::OnceLock<Mutex<HashMap<String, u32>>> =
     std::sync::OnceLock::new();
@@ -38115,9 +38708,13 @@ fn consume_test_batch_provider_marker_persist_failure(batch_id: &str) -> bool {
     let Some(remaining) = failures.get_mut(batch_id) else {
         return false;
     };
-    if *remaining == 0 { return false; }
+    if *remaining == 0 {
+        return false;
+    }
     *remaining -= 1;
-    if *remaining == 0 { failures.remove(batch_id); }
+    if *remaining == 0 {
+        failures.remove(batch_id);
+    }
     true
 }
 
@@ -38172,18 +38769,32 @@ fn consume_test_batch_core_failure(input: &ObjectActionInput) -> bool {
     let (bucket, key) = match input {
         ObjectActionInput::Delete { bucket, key, .. }
         | ObjectActionInput::Rename { bucket, key, .. } => (bucket, key),
-        ObjectActionInput::Copy { source_bucket, source_key, .. }
-        | ObjectActionInput::Move { source_bucket, source_key, .. } => (source_bucket, source_key),
+        ObjectActionInput::Copy {
+            source_bucket,
+            source_key,
+            ..
+        }
+        | ObjectActionInput::Move {
+            source_bucket,
+            source_key,
+            ..
+        } => (source_bucket, source_key),
     };
     let mut failures = BATCH_CORE_FAILURES_REMAINING
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .expect("batch core failure gate should not be poisoned");
     let scope = format!("{bucket}\n{key}");
-    let Some(remaining) = failures.get_mut(&scope) else { return false; };
-    if *remaining == 0 { return false; }
+    let Some(remaining) = failures.get_mut(&scope) else {
+        return false;
+    };
+    if *remaining == 0 {
+        return false;
+    }
     *remaining -= 1;
-    if *remaining == 0 { failures.remove(&scope); }
+    if *remaining == 0 {
+        failures.remove(&scope);
+    }
     true
 }
 
@@ -39955,7 +40566,11 @@ mod tests {
 
         async fn health(&self) -> Result<ServiceHealth, BlobError> {
             self.health_calls.fetch_add(1, Ordering::SeqCst);
-            if let Some(hook) = self.on_health_start.lock().expect("health hook poisoned").take()
+            if let Some(hook) = self
+                .on_health_start
+                .lock()
+                .expect("health hook poisoned")
+                .take()
             {
                 hook();
             }
@@ -41371,7 +41986,10 @@ mod tests {
     #[test]
     fn credential_lease_probe_interval_env_parses_with_floor() {
         unsafe {
-            std::env::set_var("CCBG_PROVIDER_CREDENTIAL_LEASE_PROBE_INTERVAL_SECONDS", "45");
+            std::env::set_var(
+                "CCBG_PROVIDER_CREDENTIAL_LEASE_PROBE_INTERVAL_SECONDS",
+                "45",
+            );
         }
         let parsed = env_u64("CCBG_PROVIDER_CREDENTIAL_LEASE_PROBE_INTERVAL_SECONDS", 300).max(30);
         unsafe {
@@ -41779,8 +42397,8 @@ mod tests {
     }
 
     fn replace_backend(state: &mut AppState, provider: ProviderId, backend: DynBackend) {
-        let generation =
-            load_provider_credential_record_or_default(&state.config, provider).credential_generation;
+        let generation = load_provider_credential_record_or_default(&state.config, provider)
+            .credential_generation;
         let mut backends = state.backends.lock().expect("backend registry should lock");
         replace_backend_in_registry(&mut backends, provider, backend, generation);
     }
@@ -42673,7 +43291,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42701,7 +43322,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42729,7 +43353,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42751,7 +43378,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42776,7 +43406,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", get(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42809,7 +43442,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42839,7 +43475,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42868,7 +43507,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42899,7 +43541,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42928,7 +43573,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42956,7 +43604,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -42982,7 +43633,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -43010,16 +43664,17 @@ mod tests {
         // configured ancestor — proving the CORS allow-list and the CSRF check
         // agree on the browser-serialized origin.
         let mut state = test_state();
-        Arc::make_mut(&mut state.config).admin_frame_ancestors = parse_frame_ancestors(Some(
-            "http://[::ffff:192.0.2.1]:61081".to_string(),
-        ))
-        .unwrap();
+        Arc::make_mut(&mut state.config).admin_frame_ancestors =
+            parse_frame_ancestors(Some("http://[::ffff:192.0.2.1]:61081".to_string())).unwrap();
         Arc::make_mut(&mut state.config).admin_cookie_secure = false;
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
             .layer(admin_cors(state.config.admin_frame_ancestors.as_deref()))
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -43036,7 +43691,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         // The CORS allow-list echoes the exact browser-serialized origin.
         assert_eq!(
-            response.headers().get("access-control-allow-origin").unwrap(),
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .unwrap(),
             "http://[::ffff:c000:201]:61081"
         );
     }
@@ -43054,7 +43712,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -43084,7 +43745,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -43111,7 +43775,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -43140,7 +43807,10 @@ mod tests {
         let app = Router::new()
             .route("/api/status", post(|| async { StatusCode::OK }))
             .with_state(state.clone())
-            .layer(middleware::from_fn_with_state(state, require_admin_csrf_safe));
+            .layer(middleware::from_fn_with_state(
+                state,
+                require_admin_csrf_safe,
+            ));
 
         let response = app
             .oneshot(
@@ -43420,7 +44090,9 @@ mod tests {
     #[tokio::test]
     async fn admin_web_contract_routes_are_injected_and_key_calls_use_helpers() {
         let state = test_state();
-        let response = admin_index(axum::extract::State(state)).await.into_response();
+        let response = admin_index(axum::extract::State(state))
+            .await
+            .into_response();
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
@@ -43485,7 +44157,11 @@ mod tests {
         let response = admin_index(axum::extract::State(state)).await;
         let headers = response.headers();
 
-        let csp = headers.get("content-security-policy").unwrap().to_str().unwrap();
+        let csp = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(csp.contains("script-src 'self' 'nonce-"));
         assert!(csp.contains("frame-ancestors 'none'"));
         assert!(csp.contains("base-uri 'none'"));
@@ -43493,7 +44169,11 @@ mod tests {
         let xfo = headers.get("x-frame-options").unwrap().to_str().unwrap();
         assert_eq!(xfo, "DENY");
 
-        let nosniff = headers.get("x-content-type-options").unwrap().to_str().unwrap();
+        let nosniff = headers
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert_eq!(nosniff, "nosniff");
 
         let hsts = headers
@@ -43525,7 +44205,11 @@ mod tests {
         let response = admin_index(axum::extract::State(state)).await;
         let headers = response.headers();
 
-        let csp = headers.get("content-security-policy").unwrap().to_str().unwrap();
+        let csp = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
         let directives = parse_csp_directives(csp);
 
         let img_src: Vec<_> = directives
@@ -43533,7 +44217,10 @@ mod tests {
             .filter(|(name, _)| name == "img-src")
             .collect();
         assert_eq!(img_src.len(), 1, "expected exactly one img-src directive");
-        assert_eq!(img_src[0].1, vec!["'self'".to_string(), "data:".to_string()]);
+        assert_eq!(
+            img_src[0].1,
+            vec!["'self'".to_string(), "data:".to_string()]
+        );
 
         // Other directives must remain intact (default-src 'self', nonce
         // script-src, and the hardened frame-ancestors 'none' default).
@@ -43560,7 +44247,11 @@ mod tests {
         let response = admin_index(axum::extract::State(state)).await;
         let headers = response.headers();
 
-        let csp = headers.get("content-security-policy").unwrap().to_str().unwrap();
+        let csp = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
         let directives = parse_csp_directives(csp);
 
         let img_src: Vec<_> = directives
@@ -43568,7 +44259,10 @@ mod tests {
             .filter(|(name, _)| name == "img-src")
             .collect();
         assert_eq!(img_src.len(), 1);
-        assert_eq!(img_src[0].1, vec!["'self'".to_string(), "data:".to_string()]);
+        assert_eq!(
+            img_src[0].1,
+            vec!["'self'".to_string(), "data:".to_string()]
+        );
 
         assert!(csp.contains("frame-ancestors http://192.168.1.1"));
         assert!(!csp.contains("frame-ancestors 'none'"));
@@ -43580,7 +44274,11 @@ mod tests {
         let response = admin_index(axum::extract::State(state)).await;
         let headers = response.headers();
 
-        let csp = headers.get("content-security-policy").unwrap().to_str().unwrap();
+        let csp = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(csp.contains("frame-ancestors 'none'"));
 
         let xfo = headers.get("x-frame-options").unwrap().to_str().unwrap();
@@ -43595,7 +44293,11 @@ mod tests {
         let response = admin_index(axum::extract::State(state)).await;
         let headers = response.headers();
 
-        let csp = headers.get("content-security-policy").unwrap().to_str().unwrap();
+        let csp = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(csp.contains("frame-ancestors http://192.168.1.1"));
         assert!(!csp.contains("frame-ancestors 'none'"));
 
@@ -43610,7 +44312,11 @@ mod tests {
         let response = admin_index(axum::extract::State(state)).await;
         let headers = response.headers();
 
-        let csp = headers.get("content-security-policy").unwrap().to_str().unwrap();
+        let csp = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(csp.contains("script-src 'self' 'nonce-"));
     }
 
@@ -43783,7 +44489,8 @@ mod tests {
                             family_quota_min_free: None,
                             family_quota_max_used: None,
                             browser_profile: None,
-                        ..Default::default() })
+                            ..Default::default()
+                        })
                         .expect("credential input should encode"),
                     ))
                     .expect("credential request should build"),
@@ -43949,7 +44656,11 @@ mod tests {
             scopes: Vec::new(),
             notes: vec!["login expired".to_string()],
         };
-        let payload = vec![backend_payload_for_test("unicom", &["primary"], unavailable)];
+        let payload = vec![backend_payload_for_test(
+            "unicom",
+            &["primary"],
+            unavailable,
+        )];
         assert!(!data_plane_readiness_ready(&payload));
     }
 
@@ -43981,11 +44692,13 @@ mod tests {
         assert_eq!(record.requires_reauth, Some(true));
         assert_eq!(record.status.as_deref(), Some("reauth_required"));
         assert!(record.first_failure_at_unix_ms.is_some());
-        assert!(record
-            .last_error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("RSP_CODE=1001"));
+        assert!(
+            record
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("RSP_CODE=1001")
+        );
     }
 
     #[test]
@@ -44012,13 +44725,13 @@ mod tests {
             ..Default::default()
         });
         persist_provider_credential_record(&state.config, provider, &record).unwrap();
-        let after_first =
-            load_provider_credential_record_or_default(&state.config, provider).credential_generation;
+        let after_first = load_provider_credential_record_or_default(&state.config, provider)
+            .credential_generation;
         assert_eq!(after_first, 1);
 
         persist_provider_credential_record(&state.config, provider, &record).unwrap();
-        let after_second =
-            load_provider_credential_record_or_default(&state.config, provider).credential_generation;
+        let after_second = load_provider_credential_record_or_default(&state.config, provider)
+            .credential_generation;
         assert_eq!(after_second, 2);
     }
 
@@ -44034,8 +44747,8 @@ mod tests {
         });
         persist_provider_credential_record(&state.config, provider, &record).unwrap();
         reset_provider_credential_lease_on_save(&state.config, provider).unwrap();
-        let generation =
-            load_provider_credential_record_or_default(&state.config, provider).credential_generation;
+        let generation = load_provider_credential_record_or_default(&state.config, provider)
+            .credential_generation;
         assert_eq!(generation, 1);
 
         // A request-side failure derived from the OLD credential set (request
@@ -44047,8 +44760,7 @@ mod tests {
             0,
             "QueryAllFiles returned RSP_CODE=1001 (无效登录信息)",
         );
-        let after =
-            load_provider_credential_lease_record(&state.config, provider).unwrap();
+        let after = load_provider_credential_lease_record(&state.config, provider).unwrap();
         assert_ne!(after.requires_reauth, Some(true));
     }
 
@@ -44061,8 +44773,8 @@ mod tests {
             ..Default::default()
         });
         persist_provider_credential_record(&state.config, provider, &record).unwrap();
-        let generation =
-            load_provider_credential_record_or_default(&state.config, provider).credential_generation;
+        let generation = load_provider_credential_record_or_default(&state.config, provider)
+            .credential_generation;
         assert_eq!(generation, 1);
 
         // A request that used the CURRENT generation must fence the lease.
@@ -44072,8 +44784,7 @@ mod tests {
             generation,
             "QueryAllFiles returned RSP_CODE=1001 (无效登录信息)",
         );
-        let after =
-            load_provider_credential_lease_record(&state.config, provider).unwrap();
+        let after = load_provider_credential_lease_record(&state.config, provider).unwrap();
         assert_eq!(after.requires_reauth, Some(true));
         assert_eq!(after.credential_generation, Some(generation));
     }
@@ -44090,7 +44801,8 @@ mod tests {
         // Capture the generation a request would have used (1), then the
         // operator saves new credentials (bumps to 2) and resets the lease.
         let request_generation =
-            load_provider_credential_record_or_default(&state.config, provider).credential_generation;
+            load_provider_credential_record_or_default(&state.config, provider)
+                .credential_generation;
         assert_eq!(request_generation, 1);
         let newer = ProviderCredentialRecord::from(ProviderCredentialInput {
             token: Some("token-v2".to_string()),
@@ -44099,7 +44811,8 @@ mod tests {
         persist_provider_credential_record(&state.config, provider, &newer).unwrap();
         reset_provider_credential_lease_on_save(&state.config, provider).unwrap();
         let current_generation =
-            load_provider_credential_record_or_default(&state.config, provider).credential_generation;
+            load_provider_credential_record_or_default(&state.config, provider)
+                .credential_generation;
         assert_eq!(current_generation, 2);
         assert_ne!(request_generation, current_generation);
 
@@ -44111,8 +44824,7 @@ mod tests {
             request_generation,
             "QueryAllFiles returned RSP_CODE=1001 (无效登录信息)",
         );
-        let after =
-            load_provider_credential_lease_record(&state.config, provider).unwrap();
+        let after = load_provider_credential_lease_record(&state.config, provider).unwrap();
         assert_eq!(after.requires_reauth, Some(false));
         assert_eq!(after.credential_generation, Some(current_generation));
     }
@@ -44271,7 +44983,10 @@ mod tests {
         let response = healthz(State(state.clone())).await;
 
         // Local liveness must not depend on provider reachability.
-        assert!(response.is_ok(), "local healthz must succeed without upstream");
+        assert!(
+            response.is_ok(),
+            "local healthz must succeed without upstream"
+        );
         let health = response.expect("healthz should return payload");
         assert!(matches!(health.0.status, HealthStatus::Healthy));
     }
@@ -44314,8 +45029,9 @@ mod tests {
         assert_eq!(resolved.source.fallback_from, None);
         // The generation must be the one registered for Telecom, not a fresh
         // read of the credential record (which would race).
-        let expected = load_provider_credential_record_or_default(&state.config, ProviderId::Telecom)
-            .credential_generation;
+        let expected =
+            load_provider_credential_record_or_default(&state.config, ProviderId::Telecom)
+                .credential_generation;
         assert_eq!(resolved.source.credential_generation, expected);
     }
 
@@ -44843,8 +45559,7 @@ mod tests {
                 provider: Some("unicom".to_string()),
                 status: Some("reauth_required".to_string()),
                 summary: Some(
-                    "Gateway can no longer use the saved Unicom credentials directly."
-                        .to_string(),
+                    "Gateway can no longer use the saved Unicom credentials directly.".to_string(),
                 ),
                 requires_reauth: Some(true),
                 captured_at_unix_ms: Some(1_700_000_000_000),
@@ -44961,7 +45676,11 @@ mod tests {
             .find(|alert| alert.id == "unicom_credential_verification_stale")
             .expect("stale verification alert should exist");
         assert_eq!(alert.severity, "warn");
-        assert!(alert.title.contains("China Unicom credential verification is stale"));
+        assert!(
+            alert
+                .title
+                .contains("China Unicom credential verification is stale")
+        );
         assert!(alert.detail.contains("lease_status=active"));
     }
 
@@ -48708,7 +49427,8 @@ mod tests {
                 family_quota_min_free: None,
                 family_quota_max_used: None,
                 browser_profile: None,
-            ..Default::default() }),
+                ..Default::default()
+            }),
         )
         .await
         .expect("provider credentials update should succeed");
@@ -48766,7 +49486,8 @@ mod tests {
                 family_quota_min_free: Some("3 GiB".to_string()),
                 family_quota_max_used: Some("6 GiB".to_string()),
                 browser_profile: None,
-            ..Default::default() }),
+                ..Default::default()
+            }),
         )
         .await
         .expect("unicom provider credentials update should succeed");
@@ -48829,7 +49550,8 @@ mod tests {
                 family_quota_min_free: None,
                 family_quota_max_used: None,
                 browser_profile: None,
-            ..Default::default() }),
+                ..Default::default()
+            }),
         )
         .await
         .expect("mobile provider credentials update should succeed");
@@ -48919,7 +49641,8 @@ mod tests {
                 family_quota_min_free: None,
                 family_quota_max_used: None,
                 browser_profile: Some(profile.clone()),
-            ..Default::default() }),
+                ..Default::default()
+            }),
         )
         .await
         .expect("telecom provider credentials update should succeed");
@@ -49065,7 +49788,8 @@ mod tests {
                 family_quota_min_free: None,
                 family_quota_max_used: None,
                 browser_profile: None,
-            ..Default::default() }),
+                ..Default::default()
+            }),
         )
         .await
         .expect("unicom provider credentials update should succeed");
@@ -49104,7 +49828,8 @@ mod tests {
                 family_quota_min_free: None,
                 family_quota_max_used: None,
                 browser_profile: None,
-            ..Default::default() }),
+                ..Default::default()
+            }),
         )
         .await
         .expect("telecom provider credentials update should succeed");
@@ -49144,7 +49869,8 @@ mod tests {
                 family_quota_min_free: None,
                 family_quota_max_used: None,
                 browser_profile: None,
-            ..Default::default() }),
+                ..Default::default()
+            }),
         )
         .await
         .expect("mobile provider credentials update should succeed");
@@ -49198,7 +49924,8 @@ mod tests {
                 family_quota_min_free: None,
                 family_quota_max_used: None,
                 browser_profile: None,
-            ..Default::default() }),
+                ..Default::default()
+            }),
         )
         .await
         .expect("credential update should succeed");
@@ -49974,12 +50701,15 @@ mod tests {
             .expect("source placement should load")
             .expect("source placement should exist");
         assert_eq!(placement.provider, "stub");
-        assert!(state
-            .metadata_store
-            .object_placement(&bucket, &destination_key)
-            .expect("destination placement should load")
-            .is_none());
-        let backend = backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
+        assert!(
+            state
+                .metadata_store
+                .object_placement(&bucket, &destination_key)
+                .expect("destination placement should load")
+                .is_none()
+        );
+        let backend =
+            backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
         assert!(backend.get_object(&bucket, &source_key).await.is_ok());
         let destination_lookup = backend.get_object(&bucket, &destination_key).await;
         assert!(matches!(destination_lookup, Err(BlobError::NotFound(_))));
@@ -49996,7 +50726,12 @@ mod tests {
         let outcome = execute_object_action_core(&state, &input)
             .await
             .expect("move remains successful");
-        assert!(outcome.warnings.iter().any(|warning| warning.contains("WAL")));
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("WAL"))
+        );
         assert_object_exists_on_home(&state, "family", "archive/source.txt").await;
     }
 
@@ -50035,8 +50770,9 @@ mod tests {
             .metadata_store
             .object_placement("root", "archive/source.txt")
             .expect("source placement should load");
-        let source_logical_before = load_logical_object_record(&state, "root", "archive/source.txt")
-            .expect("source logical metadata should load");
+        let source_logical_before =
+            load_logical_object_record(&state, "root", "archive/source.txt")
+                .expect("source logical metadata should load");
         let source_protection_plan_before = state
             .metadata_store
             .object_protection_plan("root", "archive/source.txt")
@@ -50060,9 +50796,11 @@ mod tests {
             .expect_err("move should fail when destination protection metadata persist fails");
         set_test_object_protection_plan_persist_failures("family", "archive/source.txt", 0);
 
-        assert!(error
-            .to_string()
-            .contains("injected object protection plan persist failure"));
+        assert!(
+            error
+                .to_string()
+                .contains("injected object protection plan persist failure")
+        );
         assert!(error.to_string().contains("remote move rollback succeeded"));
         assert_eq!(
             state
@@ -50128,13 +50866,7 @@ mod tests {
         else {
             panic!("seed_object_for_move requires a move input");
         };
-        seed_object_at(
-            state,
-            source_bucket,
-            source_key,
-            b"shared core move source",
-        )
-        .await;
+        seed_object_at(state, source_bucket, source_key, b"shared core move source").await;
     }
 
     async fn seed_object_at(state: &AppState, bucket: &str, key: &str, body: &'static [u8]) {
@@ -50164,7 +50896,8 @@ mod tests {
     async fn assert_object_exists_on_home(state: &AppState, bucket: &str, key: &str) {
         let home_provider = persisted_or_primary_home_provider(state, bucket, key)
             .expect("object home provider should resolve");
-        let backend = backend_for_provider(state, home_provider).expect("object backend should resolve");
+        let backend =
+            backend_for_provider(state, home_provider).expect("object backend should resolve");
         assert!(backend.get_object(bucket, key).await.is_ok());
     }
 
@@ -50361,13 +51094,21 @@ mod tests {
             .expect("source placement should load")
             .expect("source placement should exist");
         assert_eq!(placement.provider, "stub");
-        assert!(state
-            .metadata_store
-            .object_placement(&destination_bucket, &destination_key)
-            .expect("destination placement should load")
-            .is_none());
-        let backend = backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
-        assert!(backend.get_object(&source_bucket, &source_key).await.is_ok());
+        assert!(
+            state
+                .metadata_store
+                .object_placement(&destination_bucket, &destination_key)
+                .expect("destination placement should load")
+                .is_none()
+        );
+        let backend =
+            backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
+        assert!(
+            backend
+                .get_object(&source_bucket, &source_key)
+                .await
+                .is_ok()
+        );
         let destination_lookup = backend
             .get_object(&destination_bucket, &destination_key)
             .await;
@@ -51397,7 +52138,9 @@ mod tests {
     async fn admin_page_exposes_object_actions_panel() {
         let state = test_state();
 
-        let response = admin_index(axum::extract::State(state)).await.into_response();
+        let response = admin_index(axum::extract::State(state))
+            .await
+            .into_response();
         assert_eq!(response.status(), StatusCode::OK);
 
         let body = to_bytes(response.into_body(), usize::MAX)
@@ -51612,11 +52355,9 @@ mod tests {
             html.contains("function bindAssistantPanelDetailsToggles(panelId, selector, callback)")
         );
         assert!(html.contains("function renderTelecomAuthAssistant()"));
-        assert!(
-            html.contains(
-                "function detectLoggedInBrowserFlowTargets(catalogPayload, flowIds, endpointId = '')"
-            )
-        );
+        assert!(html.contains(
+            "function detectLoggedInBrowserFlowTargets(catalogPayload, flowIds, endpointId = '')"
+        ));
         assert!(html.contains("telecom_sms_login_request_code"));
         assert!(html.contains("telecom_sms_login_resume_submit_code"));
         assert!(html.contains("telecom_capture_current_session_from_logged_in_page"));
@@ -51878,7 +52619,11 @@ mod tests {
         assert!(html.contains("id=\"object-batch-delete\""));
         assert!(html.contains("id=\"object-batch-confirm-delete\""));
         assert!(html.contains("id=\"object-batch-delete-summary\""));
-        assert_eq!(html.matches("id=\"object-batch-delete-confirmation\"").count(), 1);
+        assert_eq!(
+            html.matches("id=\"object-batch-delete-confirmation\"")
+                .count(),
+            1
+        );
         assert!(html.contains("/api/object-actions/batch/preview"));
         assert!(html.contains("/api/object-actions/batch"));
         assert!(html.contains("object-batch-state:start"));
@@ -51888,7 +52633,9 @@ mod tests {
         assert!(html.contains("data-object-batch-control"));
         assert!(html.contains("objectBatchStateApi.beginExecution(state)"));
         assert!(html.contains("objectBatchStateApi.finishExecution(state, payload)"));
-        assert!(html.contains("managementPanel.scrollIntoView({ block: 'start', behavior: 'smooth' })"));
+        assert!(
+            html.contains("managementPanel.scrollIntoView({ block: 'start', behavior: 'smooth' })")
+        );
         assert!(html.contains("managementPanel.focus({ preventScroll: true })"));
         assert!(html.contains("删除云盘对象及网关元数据"));
         assert!(html.contains("这个动作只会删除网关里的 placement、logical object、protection plan 元数据，不会删除任何云盘文件"));
@@ -56105,19 +56852,26 @@ mod tests {
         assert!(response_body.contains("remote put already succeeded"));
         assert!(response_body.contains("metadata rollback succeeded"));
 
-        assert!(state
-            .metadata_store
-            .object_placement(&bucket, &key)
-            .expect("placement should load")
-            .is_none());
-        assert!(load_logical_object_record(&state, &bucket, &key)
-            .expect("logical metadata should load")
-            .is_none());
-        assert!(load_object_protection_plan(&state, &bucket, &key)
-            .expect("protection metadata should load")
-            .is_none());
+        assert!(
+            state
+                .metadata_store
+                .object_placement(&bucket, &key)
+                .expect("placement should load")
+                .is_none()
+        );
+        assert!(
+            load_logical_object_record(&state, &bucket, &key)
+                .expect("logical metadata should load")
+                .is_none()
+        );
+        assert!(
+            load_object_protection_plan(&state, &bucket, &key)
+                .expect("protection metadata should load")
+                .is_none()
+        );
 
-        let backend = backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
+        let backend =
+            backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
         let lookup = backend.get_object(&bucket, &key).await;
         assert!(matches!(lookup, Err(BlobError::NotFound(_))));
     }
@@ -56346,19 +57100,26 @@ mod tests {
         assert!(response_body.contains("remote put already succeeded"));
         assert!(response_body.contains("metadata rollback succeeded"));
 
-        assert!(state
-            .metadata_store
-            .object_placement(&bucket, &key)
-            .expect("placement should load")
-            .is_none());
-        assert!(load_logical_object_record(&state, &bucket, &key)
-            .expect("logical metadata should load")
-            .is_none());
-        assert!(load_object_protection_plan(&state, &bucket, &key)
-            .expect("protection metadata should load")
-            .is_none());
+        assert!(
+            state
+                .metadata_store
+                .object_placement(&bucket, &key)
+                .expect("placement should load")
+                .is_none()
+        );
+        assert!(
+            load_logical_object_record(&state, &bucket, &key)
+                .expect("logical metadata should load")
+                .is_none()
+        );
+        assert!(
+            load_object_protection_plan(&state, &bucket, &key)
+                .expect("protection metadata should load")
+                .is_none()
+        );
 
-        let backend = backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
+        let backend =
+            backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
         let lookup = backend.get_object(&bucket, &key).await;
         assert!(matches!(lookup, Err(BlobError::NotFound(_))));
     }
@@ -56404,19 +57165,26 @@ mod tests {
         assert!(response_body.contains("remote put already succeeded"));
         assert!(response_body.contains("metadata rollback succeeded"));
 
-        assert!(state
-            .metadata_store
-            .object_placement(&bucket, &key)
-            .expect("placement should load")
-            .is_none());
-        assert!(load_logical_object_record(&state, &bucket, &key)
-            .expect("logical metadata should load")
-            .is_none());
-        assert!(load_object_protection_plan(&state, &bucket, &key)
-            .expect("protection metadata should load")
-            .is_none());
+        assert!(
+            state
+                .metadata_store
+                .object_placement(&bucket, &key)
+                .expect("placement should load")
+                .is_none()
+        );
+        assert!(
+            load_logical_object_record(&state, &bucket, &key)
+                .expect("logical metadata should load")
+                .is_none()
+        );
+        assert!(
+            load_object_protection_plan(&state, &bucket, &key)
+                .expect("protection metadata should load")
+                .is_none()
+        );
 
-        let backend = backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
+        let backend =
+            backend_for_provider(&state, ProviderId::Stub).expect("backend should resolve");
         let lookup = backend.get_object(&bucket, &key).await;
         assert!(matches!(lookup, Err(BlobError::NotFound(_))));
     }
@@ -58650,9 +59418,10 @@ mod tests {
 
         let uri: Uri = "/v1/containers".parse().expect("uri");
         let headers = signed_headers(&state.config, &Method::GET, &uri, &[], &[]);
-        let Json(containers) = list_containers(State(state), Method::GET, OriginalUri(uri), headers)
-            .await
-            .expect("containers api should succeed");
+        let Json(containers) =
+            list_containers(State(state), Method::GET, OriginalUri(uri), headers)
+                .await
+                .expect("containers api should succeed");
         assert!(containers.len() >= 2);
         assert!(containers.iter().any(|container| container.name == "root"));
         assert!(
@@ -58858,11 +59627,7 @@ mod tests {
             self.inner.list_objects(request).await
         }
 
-        async fn get_object(
-            &self,
-            container: &str,
-            key: &str,
-        ) -> Result<ObjectPayload, BlobError> {
+        async fn get_object(&self, container: &str, key: &str) -> Result<ObjectPayload, BlobError> {
             self.inner.get_object(container, key).await
         }
 
@@ -58986,28 +59751,64 @@ mod tests {
             .plans
             .get(plan_id)
             .cloned();
-        let action = plan.as_ref().map(|plan| plan.action).unwrap_or(ObjectBatchAction::Move);
-        let input = ObjectBatchExecuteInput { plan_id: plan_id.to_string(), batch_id: batch_id.to_string(), operator: None, ticket: None, notes: None };
-        let fingerprint = object_batch_fingerprint(&AdminAuthenticatedPrincipal("admin:admin".to_string()), &input);
-        let mut control_plane = state.control_plane.lock().expect("control plane should lock");
-        control_plane.object_batch_ledger.insert(batch_id.to_string(), ObjectBatchLedgerRecord {
-            updated_at_unix_ms: current_unix_ms(), plan_id: plan_id.to_string(), fingerprint,
-            state: ObjectBatchLedgerState::InProgress, action: Some(action),
-            objects: plan.map(|plan| plan.objects).unwrap_or_default(),
-            provider_call_started_at_unix_ms: marker,
-            results: Vec::new(), response: None, error: None, recovery: None,
-        });
-        persist_control_plane_state(&state.config.control_plane_file, &control_plane).expect("ledger should persist");
+        let action = plan
+            .as_ref()
+            .map(|plan| plan.action)
+            .unwrap_or(ObjectBatchAction::Move);
+        let input = ObjectBatchExecuteInput {
+            plan_id: plan_id.to_string(),
+            batch_id: batch_id.to_string(),
+            operator: None,
+            ticket: None,
+            notes: None,
+        };
+        let fingerprint = object_batch_fingerprint(
+            &AdminAuthenticatedPrincipal("admin:admin".to_string()),
+            &input,
+        );
+        let mut control_plane = state
+            .control_plane
+            .lock()
+            .expect("control plane should lock");
+        control_plane.object_batch_ledger.insert(
+            batch_id.to_string(),
+            ObjectBatchLedgerRecord {
+                updated_at_unix_ms: current_unix_ms(),
+                plan_id: plan_id.to_string(),
+                fingerprint,
+                state: ObjectBatchLedgerState::InProgress,
+                action: Some(action),
+                objects: plan.map(|plan| plan.objects).unwrap_or_default(),
+                provider_call_started_at_unix_ms: marker,
+                results: Vec::new(),
+                response: None,
+                error: None,
+                recovery: None,
+            },
+        );
+        persist_control_plane_state(&state.config.control_plane_file, &control_plane)
+            .expect("ledger should persist");
     }
 
     #[tokio::test]
     async fn object_batch_execute_replays_same_idempotency_key() {
         let state = test_state();
-        let plan = create_move_plan_for_test(&state, "root", &["docs/a.txt"], "family", "archive/").await;
-        let input = ObjectBatchExecuteInput { plan_id: plan.plan_id, batch_id: "550e8400-e29b-41d4-a716-446655440000".to_string(), operator: Some("ops".to_string()), ticket: None, notes: None };
+        let plan =
+            create_move_plan_for_test(&state, "root", &["docs/a.txt"], "family", "archive/").await;
+        let input = ObjectBatchExecuteInput {
+            plan_id: plan.plan_id,
+            batch_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            operator: Some("ops".to_string()),
+            ticket: None,
+            notes: None,
+        };
         let principal = AdminAuthenticatedPrincipal("admin:admin".to_string());
-        let first = execute_object_batch_request(&state, principal.clone(), input.clone()).await.expect("first execution should succeed");
-        let second = execute_object_batch_request(&state, principal, input).await.expect("replay should succeed");
+        let first = execute_object_batch_request(&state, principal.clone(), input.clone())
+            .await
+            .expect("first execution should succeed");
+        let second = execute_object_batch_request(&state, principal, input)
+            .await
+            .expect("replay should succeed");
         assert_eq!(first, second);
         assert_eq!(first.completed, 1);
         assert_object_exists_on_home(&state, "family", "archive/a.txt").await;
@@ -59033,20 +59834,53 @@ mod tests {
             state.config.onedrive.enabled,
         )
         .expect("completed batch should reload from disk");
-        assert_eq!(reloaded.object_batch_ledger["550e8400-e29b-41d4-a716-446655440000"].state, ObjectBatchLedgerState::Completed);
-        assert_eq!(reloaded.object_batch_ledger["550e8400-e29b-41d4-a716-446655440000"].response.as_ref(), Some(&first));
-        assert_eq!(reloaded.object_action_history.iter().filter(|entry| entry.batch).count(), 1);
+        assert_eq!(
+            reloaded.object_batch_ledger["550e8400-e29b-41d4-a716-446655440000"].state,
+            ObjectBatchLedgerState::Completed
+        );
+        assert_eq!(
+            reloaded.object_batch_ledger["550e8400-e29b-41d4-a716-446655440000"]
+                .response
+                .as_ref(),
+            Some(&first)
+        );
+        assert_eq!(
+            reloaded
+                .object_action_history
+                .iter()
+                .filter(|entry| entry.batch)
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn object_batch_execute_rejects_final_preflight_conflict_without_provider_mutation() {
         let state = test_state();
-        let plan = create_move_plan_for_test(&state, "root", &["docs/a.txt"], "family", "archive/").await;
+        let plan =
+            create_move_plan_for_test(&state, "root", &["docs/a.txt"], "family", "archive/").await;
         seed_object_at(&state, "family", "archive/a.txt", b"late conflict").await;
-        delete_object_metadata_records(&state, "family", "archive/a.txt").expect("metadata should clear");
-        let error = execute_object_batch_request(&state, AdminAuthenticatedPrincipal("admin:admin".to_string()), ObjectBatchExecuteInput { plan_id: plan.plan_id, batch_id: "550e8400-e29b-41d4-a716-446655440001".to_string(), operator: None, ticket: None, notes: None }).await.expect_err("conflict should reject");
+        delete_object_metadata_records(&state, "family", "archive/a.txt")
+            .expect("metadata should clear");
+        let error = execute_object_batch_request(
+            &state,
+            AdminAuthenticatedPrincipal("admin:admin".to_string()),
+            ObjectBatchExecuteInput {
+                plan_id: plan.plan_id,
+                batch_id: "550e8400-e29b-41d4-a716-446655440001".to_string(),
+                operator: None,
+                ticket: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect_err("conflict should reject");
         assert_eq!(error.code, "destination_exists");
-        assert!(control_plane_snapshot(&state).object_batch_ledger.is_empty());
+        assert!(
+            control_plane_snapshot(&state)
+                .object_batch_ledger
+                .is_empty()
+        );
         assert_object_exists_on_home(&state, "root", "docs/a.txt").await;
     }
 
@@ -59086,8 +59920,14 @@ mod tests {
         .await
         .expect("late source conflict should return a truthful partial result");
 
-        assert_eq!((result.completed, result.stale_conflict, result.not_started), (1, 1, 0));
-        assert_eq!(result.results[1].reason_code.as_deref(), Some("source_changed"));
+        assert_eq!(
+            (result.completed, result.stale_conflict, result.not_started),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            result.results[1].reason_code.as_deref(),
+            Some("source_changed")
+        );
         assert_object_exists_on_home(&state, "root", "docs/b.txt").await;
         assert!(matches!(
             backend_for_test(&state, ProviderId::Stub)
@@ -59133,8 +59973,14 @@ mod tests {
         .await
         .expect("late destination conflict should return a truthful partial result");
 
-        assert_eq!((result.completed, result.stale_conflict, result.not_started), (1, 1, 1));
-        assert_eq!(result.results[1].reason_code.as_deref(), Some("destination_exists"));
+        assert_eq!(
+            (result.completed, result.stale_conflict, result.not_started),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            result.results[1].reason_code.as_deref(),
+            Some("destination_exists")
+        );
         assert_object_exists_on_home(&state, "root", "docs/b.txt").await;
         assert_object_exists_on_home(&state, "root", "docs/c.txt").await;
     }
@@ -59151,7 +59997,10 @@ mod tests {
         )
         .await;
         {
-            let mut runtime = state.object_batch_runtime.lock().expect("batch runtime should lock");
+            let mut runtime = state
+                .object_batch_runtime
+                .lock()
+                .expect("batch runtime should lock");
             runtime.selections.clear();
             assert!(runtime.plans[&plan.plan_id].expires_at_unix_ms > current_unix_ms());
         }
@@ -59208,23 +60057,82 @@ mod tests {
     #[tokio::test]
     async fn object_batch_execute_stops_remaining_items_after_failure() {
         let state = test_state();
-        let plan = create_move_plan_for_test(&state, "root", &["docs/a.txt", "docs/b.txt", "docs/c.txt"], "family", "archive/").await;
+        let plan = create_move_plan_for_test(
+            &state,
+            "root",
+            &["docs/a.txt", "docs/b.txt", "docs/c.txt"],
+            "family",
+            "archive/",
+        )
+        .await;
         set_test_batch_core_failure("root", "docs/b.txt", 1);
-        let result = execute_object_batch_request(&state, AdminAuthenticatedPrincipal("admin:admin".to_string()), ObjectBatchExecuteInput { plan_id: plan.plan_id, batch_id: "550e8400-e29b-41d4-a716-446655440002".to_string(), operator: None, ticket: None, notes: None }).await.expect("partial execution should return 200");
-        assert_eq!((result.completed, result.failed, result.not_started), (1, 1, 1));
-        assert_eq!(result.results.iter().map(|item| item.status).collect::<Vec<_>>(), vec![ObjectBatchItemStatus::Completed, ObjectBatchItemStatus::Failed, ObjectBatchItemStatus::NotStarted]);
+        let result = execute_object_batch_request(
+            &state,
+            AdminAuthenticatedPrincipal("admin:admin".to_string()),
+            ObjectBatchExecuteInput {
+                plan_id: plan.plan_id,
+                batch_id: "550e8400-e29b-41d4-a716-446655440002".to_string(),
+                operator: None,
+                ticket: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("partial execution should return 200");
+        assert_eq!(
+            (result.completed, result.failed, result.not_started),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            result
+                .results
+                .iter()
+                .map(|item| item.status)
+                .collect::<Vec<_>>(),
+            vec![
+                ObjectBatchItemStatus::Completed,
+                ObjectBatchItemStatus::Failed,
+                ObjectBatchItemStatus::NotStarted
+            ]
+        );
         assert_object_exists_on_home(&state, "root", "docs/c.txt").await;
     }
 
     #[tokio::test]
     async fn object_batch_execute_rejects_same_uuid_with_different_fingerprint() {
         let state = test_state();
-        let first = create_move_plan_for_test(&state, "root", &["docs/a.txt"], "family", "archive/").await;
-        let second = create_move_plan_for_test(&state, "root", &["docs/b.txt"], "family", "other/").await;
+        let first =
+            create_move_plan_for_test(&state, "root", &["docs/a.txt"], "family", "archive/").await;
+        let second =
+            create_move_plan_for_test(&state, "root", &["docs/b.txt"], "family", "other/").await;
         let batch_id = "550e8400-e29b-41d4-a716-446655440003".to_string();
         let principal = AdminAuthenticatedPrincipal("admin:admin".to_string());
-        execute_object_batch_request(&state, principal.clone(), ObjectBatchExecuteInput { plan_id: first.plan_id, batch_id: batch_id.clone(), operator: None, ticket: None, notes: None }).await.expect("first should succeed");
-        let error = execute_object_batch_request(&state, principal, ObjectBatchExecuteInput { plan_id: second.plan_id, batch_id, operator: None, ticket: None, notes: None }).await.expect_err("fingerprint reuse should reject");
+        execute_object_batch_request(
+            &state,
+            principal.clone(),
+            ObjectBatchExecuteInput {
+                plan_id: first.plan_id,
+                batch_id: batch_id.clone(),
+                operator: None,
+                ticket: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect("first should succeed");
+        let error = execute_object_batch_request(
+            &state,
+            principal,
+            ObjectBatchExecuteInput {
+                plan_id: second.plan_id,
+                batch_id,
+                operator: None,
+                ticket: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect_err("fingerprint reuse should reject");
         assert_eq!(error.code, "idempotency_key_reused");
         assert_object_exists_on_home(&state, "root", "docs/b.txt").await;
     }
@@ -59232,13 +60140,29 @@ mod tests {
     #[tokio::test]
     async fn object_batch_execute_rejects_after_reservation_before_first_provider_mutation() {
         let state = test_state();
-        let plan = create_move_plan_for_test(&state, "root", &["docs/a.txt"], "family", "archive/").await;
+        let plan =
+            create_move_plan_for_test(&state, "root", &["docs/a.txt"], "family", "archive/").await;
         let batch_id = "550e8400-e29b-41d4-a716-446655440004";
         set_test_batch_provider_marker_persist_failures(batch_id, 1);
-        let error = execute_object_batch_request(&state, AdminAuthenticatedPrincipal("admin:admin".to_string()), ObjectBatchExecuteInput { plan_id: plan.plan_id, batch_id: batch_id.to_string(), operator: None, ticket: None, notes: None }).await.expect_err("marker failure should reject");
+        let error = execute_object_batch_request(
+            &state,
+            AdminAuthenticatedPrincipal("admin:admin".to_string()),
+            ObjectBatchExecuteInput {
+                plan_id: plan.plan_id,
+                batch_id: batch_id.to_string(),
+                operator: None,
+                ticket: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect_err("marker failure should reject");
         set_test_batch_provider_marker_persist_failures(batch_id, 0);
         assert_eq!(error.code, "batch_ledger_unavailable");
-        assert_eq!(control_plane_snapshot(&state).object_batch_ledger[batch_id].state, ObjectBatchLedgerState::Rejected);
+        assert_eq!(
+            control_plane_snapshot(&state).object_batch_ledger[batch_id].state,
+            ObjectBatchLedgerState::Rejected
+        );
         assert_object_exists_on_home(&state, "root", "docs/a.txt").await;
     }
 
@@ -59298,24 +60222,35 @@ mod tests {
 
         assert_eq!(result.already_missing, 1);
         assert_eq!(result.completed, 0);
-        assert_eq!(result.results[0].status, ObjectBatchItemStatus::AlreadyMissing);
-        assert!(state
-            .metadata_store
-            .object_placement("root", "docs/missing-cleanup.txt")
-            .expect("placement lookup should succeed")
-            .is_none());
-        assert!(load_logical_object_record(&state, "root", "docs/missing-cleanup.txt")
-            .expect("logical lookup should succeed")
-            .is_none());
-        assert!(state
-            .metadata_store
-            .object_protection_plan("root", "docs/missing-cleanup.txt")
-            .expect("protection lookup should succeed")
-            .is_none());
-        assert!(control_plane_snapshot(&state)
-            .object_batch_ledger
-            .get("550e8400-e29b-41d4-a716-446655440008")
-            .is_some_and(|record| record.provider_call_started_at_unix_ms.is_none()));
+        assert_eq!(
+            result.results[0].status,
+            ObjectBatchItemStatus::AlreadyMissing
+        );
+        assert!(
+            state
+                .metadata_store
+                .object_placement("root", "docs/missing-cleanup.txt")
+                .expect("placement lookup should succeed")
+                .is_none()
+        );
+        assert!(
+            load_logical_object_record(&state, "root", "docs/missing-cleanup.txt")
+                .expect("logical lookup should succeed")
+                .is_none()
+        );
+        assert!(
+            state
+                .metadata_store
+                .object_protection_plan("root", "docs/missing-cleanup.txt")
+                .expect("protection lookup should succeed")
+                .is_none()
+        );
+        assert!(
+            control_plane_snapshot(&state)
+                .object_batch_ledger
+                .get("550e8400-e29b-41d4-a716-446655440008")
+                .is_some_and(|record| record.provider_call_started_at_unix_ms.is_none())
+        );
     }
 
     #[tokio::test]
@@ -59352,19 +60287,25 @@ mod tests {
         assert_eq!(result.results[0].status, ObjectBatchItemStatus::Failed);
         assert!(message.contains("remote delete was not attempted"));
         assert!(!message.contains("remote delete already succeeded"));
-        assert!(state
-            .metadata_store
-            .object_placement("root", key)
-            .expect("placement lookup should succeed")
-            .is_some());
-        assert!(load_logical_object_record(&state, "root", key)
-            .expect("logical lookup should succeed")
-            .is_some());
-        assert!(state
-            .metadata_store
-            .object_protection_plan("root", key)
-            .expect("protection lookup should succeed")
-            .is_some());
+        assert!(
+            state
+                .metadata_store
+                .object_placement("root", key)
+                .expect("placement lookup should succeed")
+                .is_some()
+        );
+        assert!(
+            load_logical_object_record(&state, "root", key)
+                .expect("logical lookup should succeed")
+                .is_some()
+        );
+        assert!(
+            state
+                .metadata_store
+                .object_protection_plan("root", key)
+                .expect("protection lookup should succeed")
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -59376,10 +60317,10 @@ mod tests {
             &["docs/missing-first.txt", "docs/provider-second.txt"],
         )
         .await;
-    backend_for_test(&state, ProviderId::Stub)
-        .delete_object("root", "docs/missing-first.txt")
-        .await
-        .expect("first raw provider object should be removable");
+        backend_for_test(&state, ProviderId::Stub)
+            .delete_object("root", "docs/missing-first.txt")
+            .await
+            .expect("first raw provider object should be removable");
         let delete_failure_backend = DeleteFailureStubBackend::new(
             "delete-must-not-run-before-marker",
             "metadata-only delete unexpectedly called provider delete",
@@ -59420,11 +60361,13 @@ mod tests {
         set_test_batch_provider_marker_persist_failures(batch_id, 0);
 
         assert_eq!(first_error.code, "batch_ledger_unavailable");
-        assert!(state
-            .metadata_store
-            .object_placement("root", "docs/missing-first.txt")
-            .expect("first placement lookup should succeed")
-            .is_none());
+        assert!(
+            state
+                .metadata_store
+                .object_placement("root", "docs/missing-first.txt")
+                .expect("first placement lookup should succeed")
+                .is_none()
+        );
         assert_object_exists_on_home(&state, "root", "docs/provider-second.txt").await;
         assert_eq!(
             control_plane_snapshot(&state)
@@ -59438,13 +60381,19 @@ mod tests {
             .object_batch_ledger
             .get(batch_id)
             .expect("rejected ledger should exist");
-        let saved_error = record.error.as_ref().expect("rejection error should be saved");
+        let saved_error = record
+            .error
+            .as_ref()
+            .expect("rejection error should be saved");
         assert_eq!(saved_error.status, first_error.status.as_u16());
         assert_eq!(saved_error.code, first_error.code);
         assert_eq!(saved_error.message, first_error.message);
         assert_eq!(saved_error.items, first_error.items);
         assert_eq!(record.results.len(), 1);
-        assert_eq!(record.results[0].status, ObjectBatchItemStatus::AlreadyMissing);
+        assert_eq!(
+            record.results[0].status,
+            ObjectBatchItemStatus::AlreadyMissing
+        );
         assert!(record.provider_call_started_at_unix_ms.is_none());
 
         let replay_error = execute_object_batch_request(
@@ -59476,7 +60425,10 @@ mod tests {
         .await;
         let batch_id = "550e8400-e29b-41d4-a716-446655440010";
         {
-            let mut control_plane = state.control_plane.lock().expect("control plane should lock");
+            let mut control_plane = state
+                .control_plane
+                .lock()
+                .expect("control plane should lock");
             control_plane.object_batch_ledger.insert(
                 batch_id.to_string(),
                 ObjectBatchLedgerRecord {
@@ -59514,10 +60466,12 @@ mod tests {
 
         assert_eq!(result.completed, 1);
         assert_object_exists_on_home(&state, "family", "archive/expired-key.txt").await;
-        assert!(control_plane_snapshot(&state)
-            .object_batch_ledger
-            .get(batch_id)
-            .is_some_and(|record| record.fingerprint != "expired-fingerprint"));
+        assert!(
+            control_plane_snapshot(&state)
+                .object_batch_ledger
+                .get(batch_id)
+                .is_some_and(|record| record.fingerprint != "expired-fingerprint")
+        );
     }
 
     #[tokio::test]
@@ -59559,7 +60513,11 @@ mod tests {
         assert!(record.response.is_none());
         assert!(record.recovery.is_some());
         assert!(!control_plane.object_action_history.iter().any(|entry| {
-            entry.batch && entry.items.iter().any(|item| item.source.key == "docs/final-persist-failure.txt")
+            entry.batch
+                && entry
+                    .items
+                    .iter()
+                    .any(|item| item.source.key == "docs/final-persist-failure.txt")
         }));
         let reloaded = load_control_plane_state(
             &state.config.control_plane_file,
@@ -59568,9 +60526,16 @@ mod tests {
             state.config.onedrive.enabled,
         )
         .expect("interrupted batch should reload from disk");
-        assert_eq!(reloaded.object_batch_ledger[batch_id].state, ObjectBatchLedgerState::Interrupted);
+        assert_eq!(
+            reloaded.object_batch_ledger[batch_id].state,
+            ObjectBatchLedgerState::Interrupted
+        );
         assert!(reloaded.object_action_history.iter().all(|entry| {
-            !entry.batch || !entry.items.iter().any(|item| item.source.key == "docs/final-persist-failure.txt")
+            !entry.batch
+                || !entry
+                    .items
+                    .iter()
+                    .any(|item| item.source.key == "docs/final-persist-failure.txt")
         }));
 
         let replay_error = execute_object_batch_request(
@@ -59593,7 +60558,12 @@ mod tests {
     #[test]
     fn object_batch_load_recovery_rejects_in_progress_without_provider_marker() {
         let state = test_state();
-        insert_test_in_progress_batch_ledger(&state, "550e8400-e29b-41d4-a716-446655440005", "missing-plan", None);
+        insert_test_in_progress_batch_ledger(
+            &state,
+            "550e8400-e29b-41d4-a716-446655440005",
+            "missing-plan",
+            None,
+        );
         let control_plane = load_control_plane_state(
             &state.config.control_plane_file,
             &state.config.credentials_dir,
@@ -59603,17 +60573,44 @@ mod tests {
         .expect("control plane reload should recover in-progress batch");
         let record = &control_plane.object_batch_ledger["550e8400-e29b-41d4-a716-446655440005"];
         assert_eq!(record.state, ObjectBatchLedgerState::Rejected);
-        assert_eq!(record.error.as_ref().map(|error| error.code.as_str()), Some("batch_not_started"));
+        assert_eq!(
+            record.error.as_ref().map(|error| error.code.as_str()),
+            Some("batch_not_started")
+        );
     }
 
     #[tokio::test]
     async fn object_batch_recovery_contract_is_not_replayed() {
         let state = test_state();
-        let plan = create_move_plan_for_test(&state, "root", &["docs/a.txt", "docs/b.txt"], "family", "archive/").await;
+        let plan = create_move_plan_for_test(
+            &state,
+            "root",
+            &["docs/a.txt", "docs/b.txt"],
+            "family",
+            "archive/",
+        )
+        .await;
         let batch_id = "550e8400-e29b-41d4-a716-446655440006";
-        insert_test_in_progress_batch_ledger(&state, batch_id, &plan.plan_id, Some(current_unix_ms()));
+        insert_test_in_progress_batch_ledger(
+            &state,
+            batch_id,
+            &plan.plan_id,
+            Some(current_unix_ms()),
+        );
         recover_object_batch_ledger(&state);
-        let error = execute_object_batch_request(&state, AdminAuthenticatedPrincipal("admin:admin".to_string()), ObjectBatchExecuteInput { plan_id: plan.plan_id, batch_id: batch_id.to_string(), operator: None, ticket: None, notes: None }).await.expect_err("interrupted batch should require review");
+        let error = execute_object_batch_request(
+            &state,
+            AdminAuthenticatedPrincipal("admin:admin".to_string()),
+            ObjectBatchExecuteInput {
+                plan_id: plan.plan_id,
+                batch_id: batch_id.to_string(),
+                operator: None,
+                ticket: None,
+                notes: None,
+            },
+        )
+        .await
+        .expect_err("interrupted batch should require review");
         assert_eq!(error.code, "batch_recovery_required");
         assert!(error.recovery.is_some());
         assert_object_exists_on_home(&state, "root", "docs/a.txt").await;
@@ -59648,7 +60645,11 @@ mod tests {
         assert_eq!(snapshot.read_source, ProviderId::Stub);
         assert_eq!(snapshot.fallback_from, None);
         assert_eq!(snapshot.topology_fingerprint, "rev:0");
-        assert!(snapshot.objects.contains_key(&("root".to_string(), "docs/a.txt".to_string())));
+        assert!(
+            snapshot
+                .objects
+                .contains_key(&("root".to_string(), "docs/a.txt".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -59684,12 +60685,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_rejects_destination_conflict_without_mutation() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
         seed_object_at(&state, "family", "archive/a.txt", b"existing").await;
         delete_object_metadata_records(&state, "family", "archive/a.txt")
             .expect("destination test metadata should be removable");
@@ -59723,12 +60720,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_rejects_destination_metadata_conflict_without_mutation() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
         seed_object_at(&state, "family", "keep-bucket.txt", b"bucket marker").await;
         persist_object_home_provider(&state, ProviderId::Stub, "family", "archive/a.txt")
             .expect("destination placement should seed");
@@ -59746,7 +60739,10 @@ mod tests {
         .expect_err("destination metadata must block preview");
 
         assert_eq!(error.code, "destination_metadata_exists");
-        assert_eq!(error.items[0].reason_code.as_deref(), Some("destination_metadata_exists"));
+        assert_eq!(
+            error.items[0].reason_code.as_deref(),
+            Some("destination_metadata_exists")
+        );
         assert_object_exists_on_home(&state, "root", "docs/a.txt").await;
         assert!(
             state
@@ -59791,12 +60787,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_noop_is_not_a_destination_conflict() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
 
         let Json(payload) = preview_object_batch(
             State(state.clone()),
@@ -59811,7 +60803,10 @@ mod tests {
         .expect("same canonical source and destination should be a no-op");
 
         assert_eq!(payload.items.len(), 1);
-        assert_eq!(payload.items[0].status, admin_api::ObjectBatchItemStatus::NoOp);
+        assert_eq!(
+            payload.items[0].status,
+            admin_api::ObjectBatchItemStatus::NoOp
+        );
         assert_eq!(
             payload.items[0].destination,
             Some(batch_object("root", "docs/a.txt"))
@@ -59921,7 +60916,10 @@ mod tests {
         .await
         .expect("unchanged encrypted source should preview successfully");
 
-        assert_eq!(payload.items[0].status, admin_api::ObjectBatchItemStatus::Ready);
+        assert_eq!(
+            payload.items[0].status,
+            admin_api::ObjectBatchItemStatus::Ready
+        );
         assert_eq!(
             payload.items[0].destination,
             Some(batch_object("family", "archive/batch-preview.txt"))
@@ -59938,12 +60936,9 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_preserves_basename_and_stores_ready_plan() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("photos/2026/a.jpg", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("photos/2026/a.jpg", b"source")])
+                .await;
         seed_object_at(&state, "family", "bucket-marker.txt", b"target bucket").await;
 
         let Json(payload) = preview_object_batch(
@@ -59958,7 +60953,10 @@ mod tests {
         .await
         .expect("non-conflicting move should produce a plan");
 
-        assert_eq!(payload.items[0].status, admin_api::ObjectBatchItemStatus::Ready);
+        assert_eq!(
+            payload.items[0].status,
+            admin_api::ObjectBatchItemStatus::Ready
+        );
         assert_eq!(
             payload.items[0].destination,
             Some(batch_object("family", "archive/a.jpg"))
@@ -59967,8 +60965,14 @@ mod tests {
             .object_batch_runtime
             .lock()
             .expect("batch runtime should lock");
-        let plan = runtime.plans.get(&payload.plan_id).expect("plan should exist");
-        assert_eq!(plan.objects[0].source, batch_object("root", "photos/2026/a.jpg"));
+        let plan = runtime
+            .plans
+            .get(&payload.plan_id)
+            .expect("plan should exist");
+        assert_eq!(
+            plan.objects[0].source,
+            batch_object("root", "photos/2026/a.jpg")
+        );
         assert_eq!(
             plan.objects[0].destination,
             Some(batch_object("family", "archive/a.jpg"))
@@ -60008,12 +61012,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_rejects_stale_selection() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
         state
             .object_batch_runtime
             .lock()
@@ -60042,12 +61042,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_rejects_selection_after_topology_changes() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
         let _ = update_topology(
             State(state.clone()),
             Json(TopologyUpdateInput {
@@ -60081,12 +61077,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_rejects_changed_source_identity() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"old")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"old")]).await;
         seed_object_at(&state, "root", "docs/a.txt", b"new identity").await;
 
         let error = preview_object_batch(
@@ -60102,19 +61094,18 @@ mod tests {
         .expect_err("changed identity must block preview");
 
         assert_eq!(error.code, "source_changed");
-        assert_eq!(error.items[0].status, admin_api::ObjectBatchItemStatus::StaleConflict);
+        assert_eq!(
+            error.items[0].status,
+            admin_api::ObjectBatchItemStatus::StaleConflict
+        );
         assert_object_exists_on_home(&state, "root", "docs/a.txt").await;
     }
 
     #[tokio::test]
     async fn object_batch_preview_rejects_missing_target_bucket() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
 
         let error = preview_object_batch(
             State(state.clone()),
@@ -60137,12 +61128,8 @@ mod tests {
         let mut state = test_state();
         let telecom_backend: DynBackend = Arc::new(StubBackend::new());
         replace_backend(&mut state, ProviderId::Telecom, telecom_backend);
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
         persist_object_home_provider(&state, ProviderId::Telecom, "root", "docs/a.txt")
             .expect("mismatched home placement should seed");
 
@@ -60208,12 +61195,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_rejects_duplicate_requested_objects() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
 
         let error = preview_object_batch(
             State(state),
@@ -60274,12 +61257,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_rejects_invalid_paths() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
         let invalid_sources = [
             batch_object("", "docs/a.txt"),
             batch_object("ro/ot", "docs/a.txt"),
@@ -60386,12 +61365,8 @@ mod tests {
     #[tokio::test]
     async fn object_batch_preview_allows_delete_of_already_missing_selection_item() {
         let state = test_state();
-        let selection = seed_object_browser_selection(
-            &state,
-            "root",
-            vec![("docs/a.txt", b"source")],
-        )
-        .await;
+        let selection =
+            seed_object_browser_selection(&state, "root", vec![("docs/a.txt", b"source")]).await;
         let backend = backend_for_provider(&state, ProviderId::Stub).expect("stub should resolve");
         backend
             .delete_object("root", "docs/a.txt")
@@ -60411,7 +61386,10 @@ mod tests {
         .await
         .expect("already missing delete should still produce a cleanup plan");
 
-        assert_eq!(payload.items[0].status, admin_api::ObjectBatchItemStatus::AlreadyMissing);
+        assert_eq!(
+            payload.items[0].status,
+            admin_api::ObjectBatchItemStatus::AlreadyMissing
+        );
         assert!(payload.items[0].destination.is_none());
     }
 
@@ -61907,11 +62885,7 @@ mod tests {
 
         // Force the store enqueue to fail. The prepared job must NOT be
         // published: a worker must never observe an unpersisted job.
-        set_test_put_object_replication_enqueue_failures(
-            "placeholder",
-            "worker/store-fail.txt",
-            1,
-        );
+        set_test_put_object_replication_enqueue_failures("placeholder", "worker/store-fail.txt", 1);
 
         let jobs = state.replication.prepare_put(
             &runtime_topology(&state),
@@ -61922,9 +62896,13 @@ mod tests {
             18,
             Some("text/plain".to_string()),
         );
-        let result =
-            enqueue_put_object_replication_jobs(&state, "placeholder", "worker/store-fail.txt", &jobs)
-                .await;
+        let result = enqueue_put_object_replication_jobs(
+            &state,
+            "placeholder",
+            "worker/store-fail.txt",
+            &jobs,
+        )
+        .await;
         assert!(result.is_err(), "injected store failure must propagate");
         assert_eq!(
             state.replication.snapshot().pending_count,
@@ -67210,9 +68188,18 @@ mod tests {
     fn sanitize_wal_path_component_rejects_dots_and_dangerous_chars() {
         use super::sanitize_gateway_write_ahead_log_path_component;
 
-        assert_eq!(sanitize_gateway_write_ahead_log_path_component("app"), "app");
-        assert_eq!(sanitize_gateway_write_ahead_log_path_component("my-app"), "my-app");
-        assert_eq!(sanitize_gateway_write_ahead_log_path_component("my_app"), "my_app");
+        assert_eq!(
+            sanitize_gateway_write_ahead_log_path_component("app"),
+            "app"
+        );
+        assert_eq!(
+            sanitize_gateway_write_ahead_log_path_component("my-app"),
+            "my-app"
+        );
+        assert_eq!(
+            sanitize_gateway_write_ahead_log_path_component("my_app"),
+            "my_app"
+        );
         assert_eq!(
             sanitize_gateway_write_ahead_log_path_component("a..b"),
             "a--b"
@@ -67243,9 +68230,14 @@ mod tests {
     async fn v1_containers_rejects_unsigned_request() {
         let state = test_state();
         let uri: Uri = "/v1/containers".parse().expect("uri");
-        let error = list_containers(State(state), Method::GET, OriginalUri(uri), HeaderMap::new())
-            .await
-            .expect_err("unsigned containers request should be rejected");
+        let error = list_containers(
+            State(state),
+            Method::GET,
+            OriginalUri(uri),
+            HeaderMap::new(),
+        )
+        .await
+        .expect_err("unsigned containers request should be rejected");
         assert_eq!(error.into_response().status(), StatusCode::FORBIDDEN);
     }
 
@@ -67322,7 +68314,7 @@ mod tests {
         );
     }
 
-#[tokio::test]
+    #[tokio::test]
     async fn provider_limit_probe_works_with_bounded_channel() {
         let mut state = test_state();
         let backend = Arc::new(
@@ -67357,7 +68349,7 @@ mod tests {
             .await
         });
 
-let mut saw_event = false;
+        let mut saw_event = false;
         while let Some(payload) = receiver.recv().await {
             saw_event = true;
         }
@@ -67397,7 +68389,9 @@ let mut saw_event = false;
         let bucket = "root".to_string();
         let key = "f1-bench/probe.txt".to_string();
         let body = Bytes::from_static(b"f1 workload probe payload");
-        let uri: Uri = format!("/{bucket}/{key}").parse().expect("uri should parse");
+        let uri: Uri = format!("/{bucket}/{key}")
+            .parse()
+            .expect("uri should parse");
 
         let put_headers = |body: &[u8]| {
             signed_headers(
@@ -67429,7 +68423,11 @@ let mut saw_event = false;
                 .oneshot(request)
                 .await
                 .expect("router should respond");
-            assert_eq!(response.status(), StatusCode::OK, "warmup PUT should succeed");
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "warmup PUT should succeed"
+            );
         }
 
         // Replication worker loop, exactly as production: `main` spawns
@@ -67454,8 +68452,7 @@ let mut saw_event = false;
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let gaps2 = gaps.clone();
         let heartbeat = tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_millis(1));
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(1));
             interval.tick().await; // consume the immediate first tick
             let mut last = Instant::now();
             loop {
@@ -67496,13 +68493,7 @@ let mut saw_event = false;
 
             // DELETE: DB-heavy path (placement + logical + WAL + replication).
             let t1 = Instant::now();
-            let del_headers = signed_headers(
-                &state.config,
-                &Method::DELETE,
-                &uri,
-                &[],
-                &[],
-            );
+            let del_headers = signed_headers(&state.config, &Method::DELETE, &uri, &[], &[]);
             let mut del_request = Request::builder()
                 .method(Method::DELETE)
                 .uri(uri.clone())
@@ -67540,7 +68531,11 @@ let mut saw_event = false;
                 .oneshot(request)
                 .await
                 .expect("router should respond");
-            assert_eq!(response.status(), StatusCode::OK, "recreate PUT {i} should succeed");
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "recreate PUT {i} should succeed"
+            );
         }
 
         heartbeat.abort();
@@ -67554,7 +68549,12 @@ let mut saw_event = false;
             let mut s = v.to_vec();
             s.sort_by(|a, b| a.partial_cmp(b).expect("latency should be comparable"));
             let n = s.len();
-            (s[n / 2], s[(n * 95) / 100], s[(n * 99) / 100], *s.last().unwrap())
+            (
+                s[n / 2],
+                s[(n * 95) / 100],
+                s[(n * 99) / 100],
+                *s.last().unwrap(),
+            )
         }
 
         let (put_p50, put_p95, put_p99, put_max) = stats(&put_lat);
@@ -67562,9 +68562,15 @@ let mut saw_event = false;
         let (gap_p50, gap_p95, gap_p99, gap_max) = stats(&gaps);
 
         println!("\n=== F1 real-workload (1-worker runtime, worker loop running) ===");
-        println!("PUT     p50={put_p50:.3}ms p95={put_p95:.3}ms p99={put_p99:.3}ms max={put_max:.3}ms");
-        println!("DELETE  p50={del_p50:.3}ms p95={del_p95:.3}ms p99={del_p99:.3}ms max={del_max:.3}ms");
-        println!("canary-gap p50={gap_p50:.3}ms p95={gap_p95:.3}ms p99={gap_p99:.3}ms max={gap_max:.3}ms");
+        println!(
+            "PUT     p50={put_p50:.3}ms p95={put_p95:.3}ms p99={put_p99:.3}ms max={put_max:.3}ms"
+        );
+        println!(
+            "DELETE  p50={del_p50:.3}ms p95={del_p95:.3}ms p99={del_p99:.3}ms max={del_max:.3}ms"
+        );
+        println!(
+            "canary-gap p50={gap_p50:.3}ms p95={gap_p95:.3}ms p99={gap_p99:.3}ms max={gap_max:.3}ms"
+        );
         println!("(canary-gap max = longest worker starvation = F1 symptom)");
     }
 }

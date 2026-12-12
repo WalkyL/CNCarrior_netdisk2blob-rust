@@ -5242,13 +5242,17 @@ mod tests {
             .await
             .expect_err("copy rename should be blocked");
 
-        assert!(error
-            .to_string()
-            .contains("keeping the same basename at the destination"));
+        assert!(
+            error
+                .to_string()
+                .contains("keeping the same basename at the destination")
+        );
         let requests = server.requests();
-        assert!(requests
-            .iter()
-            .all(|request| request["__operation"] != COPY_FILE_OPERATION));
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["__operation"] != COPY_FILE_OPERATION)
+        );
     }
 
     #[tokio::test]

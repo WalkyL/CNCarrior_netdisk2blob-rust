@@ -796,13 +796,13 @@ impl MobileBlobAdapter {
                         "China Mobile file/create reported an existing object without an uploadId even after staging the old object and retrying".to_string(),
                     ));
                 }
-                let existing_file_ids =
-                    self.find_child_file_ids(parent_file_id, file_name).await?;
+                let existing_file_ids = self.find_child_file_ids(parent_file_id, file_name).await?;
                 if !existing_file_ids.is_empty() {
                     for file_id in existing_file_ids {
                         let staging_name = staging_file_name(file_name);
-                        if let Err(error) =
-                            self.update_file_name(file_id.as_str(), staging_name.as_str()).await
+                        if let Err(error) = self
+                            .update_file_name(file_id.as_str(), staging_name.as_str())
+                            .await
                         {
                             self.restore_staged_backups(&staged_backups).await;
                             return Err(error);
@@ -856,7 +856,10 @@ impl MobileBlobAdapter {
         }
     }
 
-    async fn discard_staged_backups(&self, backups: &[StagedOverwriteBackup]) -> Result<(), BlobError> {
+    async fn discard_staged_backups(
+        &self,
+        backups: &[StagedOverwriteBackup],
+    ) -> Result<(), BlobError> {
         for backup in backups {
             self.delete_file_id(backup.file_id.as_str()).await?;
         }
@@ -3632,7 +3635,10 @@ mod tests {
         let app = Router::new()
             .route("/hcy/file/list", post(mock_health_list))
             .route("/health/personal", post(mock_health_personal_disk_info))
-            .route("/health/family", post(mock_family_disk_info_business_rejection));
+            .route(
+                "/health/family",
+                post(mock_family_disk_info_business_rejection),
+            );
         tokio::spawn(async move {
             axum::serve(listener, app)
                 .await
@@ -3718,7 +3724,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock mobile prefix server");
-        let address = listener.local_addr().expect("mock mobile prefix local addr");
+        let address = listener
+            .local_addr()
+            .expect("mock mobile prefix local addr");
         let base_url = format!("http://{address}");
         let mut items_by_parent = BTreeMap::new();
         // The managed container root resolves to ccbg-managed/root, so the
@@ -3797,7 +3805,10 @@ mod tests {
 
         // Raw "docs" (S3 substring semantics) also reaches the sibling subtree.
         let no_slash = keys_for(MOBILE_ROOT_CONTAINER, Some("docs")).await;
-        assert_eq!(no_slash, vec!["docs-archive/old.txt", "docs/a.txt", "docs/b.txt"]);
+        assert_eq!(
+            no_slash,
+            vec!["docs-archive/old.txt", "docs/a.txt", "docs/b.txt"]
+        );
 
         // The sibling is reachable by its own prefix.
         let archive = keys_for(MOBILE_ROOT_CONTAINER, Some("docs-archive/")).await;
@@ -3836,11 +3847,7 @@ mod tests {
             "dir-docs".to_string(),
             vec![
                 sample_file_item("file-visible", "a.txt", 3),
-                sample_file_item(
-                    "file-staged",
-                    ".ccbg-staging-abcdefg12345678-probe.bin",
-                    7,
-                ),
+                sample_file_item("file-staged", ".ccbg-staging-abcdefg12345678-probe.bin", 7),
             ],
         );
         let state = MockMobileState {
@@ -4140,9 +4147,7 @@ mod tests {
             .expect("events poisoned")
             .push(format!(
                 "create:{}",
-                body.get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
+                body.get("name").and_then(Value::as_str).unwrap_or_default()
             ));
         let mut create_call_count = state
             .create_call_count
@@ -4377,10 +4382,7 @@ mod tests {
             .to_string();
         let new_name = body.get("name").and_then(Value::as_str).map(str::to_string);
         if let Some(new_name) = new_name {
-            let mut items_by_parent = state
-                .items_by_parent
-                .lock()
-                .expect("items poisoned");
+            let mut items_by_parent = state.items_by_parent.lock().expect("items poisoned");
             for items in items_by_parent.values_mut() {
                 for item in items.iter_mut() {
                     if item.get("fileId").and_then(Value::as_str) == Some(file_id.as_str()) {
@@ -5478,7 +5480,8 @@ mod tests {
         let base_url = format!("http://{address}");
 
         let mut control = MockUploadControl::default();
-        control.complete_error_on_call = Some((1, "04010319".to_string(), "Insufficient Rights".to_string()));
+        control.complete_error_on_call =
+            Some((1, "04010319".to_string(), "Insufficient Rights".to_string()));
         let upload_state = MockMobileUploadState {
             base_url: base_url.clone(),
             items_by_parent: Arc::new(Mutex::new(BTreeMap::from([
@@ -5536,7 +5539,10 @@ mod tests {
             content_type: Some("application/octet-stream".to_string()),
             preferred_upload_part_size_bytes: None,
         };
-        let error = adapter.put_object(request).await.expect_err("put should fail");
+        let error = adapter
+            .put_object(request)
+            .await
+            .expect_err("put should fail");
         assert!(error.to_string().contains("04010319"));
 
         // The old object must be restored to its original name after failure.

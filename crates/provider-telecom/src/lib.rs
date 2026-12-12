@@ -6268,7 +6268,10 @@ AwIDAQAB\n\
             })
             .await
             .expect_err("family copy+rename should be blocked");
-        assert!(matches!(family_copy_rename_error, BlobError::NotImplemented(_)));
+        assert!(matches!(
+            family_copy_rename_error,
+            BlobError::NotImplemented(_)
+        ));
 
         let family_move_rename_error = adapter
             .move_object(MoveObjectRequest {
@@ -6279,7 +6282,10 @@ AwIDAQAB\n\
             })
             .await
             .expect_err("family move+rename should be blocked");
-        assert!(matches!(family_move_rename_error, BlobError::NotImplemented(_)));
+        assert!(matches!(
+            family_move_rename_error,
+            BlobError::NotImplemented(_)
+        ));
 
         adapter
             .copy_object(CopyObjectRequest {

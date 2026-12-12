@@ -323,7 +323,11 @@ fn ensure_dir(path: &Path) -> Result<()> {
 
 fn atomic_write_text(path: &Path, contents: &str) -> Result<()> {
     ensure_dir(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    let temp_path = path.with_file_name(format!(".{}.tmp-{}", path.file_name().and_then(|v| v.to_str()).unwrap_or("tmp"), std::process::id()));
+    let temp_path = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|v| v.to_str()).unwrap_or("tmp"),
+        std::process::id()
+    ));
     fs::write(&temp_path, contents)
         .with_context(|| format!("write temporary file {}", temp_path.display()))?;
     fs::rename(&temp_path, path)
@@ -395,11 +399,17 @@ fn choose_fusermount() -> Option<&'static str> {
 
 fn unmount_path(path: &Path) {
     if let Some(fusermount) = choose_fusermount() {
-        let _ = Command::new(fusermount).args(["-u", &path.display().to_string()]).status();
-        let _ = Command::new(fusermount).args(["-uz", &path.display().to_string()]).status();
+        let _ = Command::new(fusermount)
+            .args(["-u", &path.display().to_string()])
+            .status();
+        let _ = Command::new(fusermount)
+            .args(["-uz", &path.display().to_string()])
+            .status();
     }
     let _ = Command::new("umount").arg(path).status();
-    let _ = Command::new("umount").args(["-l", &path.display().to_string()]).status();
+    let _ = Command::new("umount")
+        .args(["-l", &path.display().to_string()])
+        .status();
 }
 
 fn runtime_metadata(paths: &ResolvedPaths) -> Value {
@@ -594,7 +604,11 @@ fn managed_unit_name(role: &str, identifier: Option<&str>) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let slug = if slug.is_empty() { "default" } else { slug.as_str() };
+    let slug = if slug.is_empty() {
+        "default"
+    } else {
+        slug.as_str()
+    };
     let mut hasher = Sha1::new();
     hasher.update(identifier.as_bytes());
     let digest = hex_encode(hasher.finalize());
@@ -651,7 +665,10 @@ fn start_transient_unit(unit_name: &str, command: &[String], log_path: &Path) ->
     let pid = systemd_unit_main_pid(unit_name)
         .with_context(|| format!("resolve main pid for transient unit {unit_name}"))?;
     if !pid_exists(pid) {
-        bail!("managed unit {unit_name} exited immediately; see {}", log_path.display());
+        bail!(
+            "managed unit {unit_name} exited immediately; see {}",
+            log_path.display()
+        );
     }
     Ok(pid)
 }
@@ -1220,8 +1237,18 @@ fn generate_smb_conf(model: &SidecarModel) -> String {
 }
 
 fn write_runtime_files(model: &SidecarModel) -> Result<()> {
-    ensure_dir(model.rclone_conf_path.parent().unwrap_or_else(|| Path::new(".")))?;
-    ensure_dir(model.smb_conf_path.parent().unwrap_or_else(|| Path::new(".")))?;
+    ensure_dir(
+        model
+            .rclone_conf_path
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
+    )?;
+    ensure_dir(
+        model
+            .smb_conf_path
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
+    )?;
     atomic_write_text(&model.rclone_conf_path, &generate_rclone_conf(model))?;
     atomic_write_text(&model.smb_conf_path, &generate_smb_conf(model))?;
     Ok(())
@@ -1263,7 +1290,11 @@ fn ensure_mount_permissions(mount_root: &Path) -> Result<()> {
     if let Some(group_info) = capture_output(&["getent", "group", SMB_GROUP_NAME]) {
         let parts = group_info.split(':').collect::<Vec<_>>();
         if let Some(gid) = parts.get(2).copied() {
-            run_best_effort(&["chown", &format!("0:{gid}"), &mount_root.display().to_string()]);
+            run_best_effort(&[
+                "chown",
+                &format!("0:{gid}"),
+                &mount_root.display().to_string(),
+            ]);
         }
     }
     run_best_effort(&["chmod", "770", &mount_root.display().to_string()]);
@@ -1296,17 +1327,40 @@ fn prepare_samba_runtime_tree(model: &SidecarModel) -> Result<()> {
     let private_dir = model.runtime_root.join("private").display().to_string();
     run_best_effort(&["chown", "-R", "0:0", &runtime_root]);
     run_best_effort(&["chmod", "755", &runtime_root]);
-    run_best_effort(&["chmod", "755", &model.runtime_root.join("run").display().to_string()]);
+    run_best_effort(&[
+        "chmod",
+        "755",
+        &model.runtime_root.join("run").display().to_string(),
+    ]);
     run_best_effort(&["chmod", "700", &private_dir]);
-    run_best_effort(&["chmod", "755", &model.runtime_root.join("state").display().to_string()]);
-    run_best_effort(&["chmod", "755", &model.runtime_root.join("cache").display().to_string()]);
-    run_best_effort(&["chmod", "755", &model.runtime_root.join("locks").display().to_string()]);
-    run_best_effort(&["chmod", "755", &model.runtime_root.join("logs").display().to_string()]);
+    run_best_effort(&[
+        "chmod",
+        "755",
+        &model.runtime_root.join("state").display().to_string(),
+    ]);
+    run_best_effort(&[
+        "chmod",
+        "755",
+        &model.runtime_root.join("cache").display().to_string(),
+    ]);
+    run_best_effort(&[
+        "chmod",
+        "755",
+        &model.runtime_root.join("locks").display().to_string(),
+    ]);
+    run_best_effort(&[
+        "chmod",
+        "755",
+        &model.runtime_root.join("logs").display().to_string(),
+    ]);
     Ok(())
 }
 
 fn command_success(command: &mut Command) -> bool {
-    command.status().map(|status| status.success()).unwrap_or(false)
+    command
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 fn ensure_group(name: &str) -> Result<()> {
@@ -1437,7 +1491,10 @@ fn stop_model_runtime(model: &SidecarModel) {
                 .file_name()
                 .and_then(|value| value.to_str())
                 .unwrap_or_default();
-            if executable == "rclone" && args.len() >= 4 && args.get(1).map(String::as_str) == Some("mount") {
+            if executable == "rclone"
+                && args.len() >= 4
+                && args.get(1).map(String::as_str) == Some("mount")
+            {
                 if rclone_remotes.contains(&args[2]) || mount_paths.contains(&args[3]) {
                     terminate_pid(pid);
                 }
@@ -1503,7 +1560,11 @@ fn start_rclone_mounts(model: &SidecarModel) -> Result<Vec<ShareRuntimeState>> {
     let mut share_states = Vec::new();
     for share in &model.shares {
         ensure_dir(&share.mount_path)?;
-        run_best_effort(&["chown", &format!("0:{group_gid}"), &share.mount_path.display().to_string()]);
+        run_best_effort(&[
+            "chown",
+            &format!("0:{group_gid}"),
+            &share.mount_path.display().to_string(),
+        ]);
         run_best_effort(&["chmod", "770", &share.mount_path.display().to_string()]);
         let log_path = log_dir.join(format!("rclone-{}.log", share.id));
         let unit_name = managed_unit_name("rclone", Some(&share.id));
@@ -1622,7 +1683,9 @@ fn listener_probe_addr(bind_addr: &str, port: u16) -> Result<SocketAddr> {
     } else {
         format!("{host}:{port}")
     };
-    target.parse().with_context(|| format!("parse listener probe target {target}"))
+    target
+        .parse()
+        .with_context(|| format!("parse listener probe target {target}"))
 }
 
 fn listener_ready(bind_addr: &str, port: u16) -> bool {
@@ -1726,7 +1789,9 @@ fn build_runtime_payload(
     let total_rss_bytes = processes.iter().map(|entry| entry.rss_bytes).sum::<u64>();
     let running_process_count = processes.iter().filter(|entry| entry.running).count();
     let mounted_share_count = share_states.iter().filter(|entry| entry.mounted).count();
-    let enabled_share_count = model.map(|value| value.shares.len()).unwrap_or(share_states.len());
+    let enabled_share_count = model
+        .map(|value| value.shares.len())
+        .unwrap_or(share_states.len());
     let listener = model.map(|value| format!("{}:{}", value.bind_addr, value.port));
     let listener_ready_value = model
         .and_then(|value| {
@@ -1861,7 +1926,11 @@ fn run_sync_with_paths(paths: &ResolvedPaths) -> Result<()> {
                     .map(PathBuf::from)
                     .unwrap_or_default();
                 ShareRuntimeState {
-                    id: entry.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    id: entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     share_name: entry
                         .get("share_name")
                         .and_then(Value::as_str)
@@ -1873,7 +1942,10 @@ fn run_sync_with_paths(paths: &ResolvedPaths) -> Result<()> {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
-                    read_only: entry.get("read_only").and_then(Value::as_bool).unwrap_or(false),
+                    read_only: entry
+                        .get("read_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     pid: if pid_exists(pid) { Some(pid) } else { None },
                     unit_name: entry
                         .get("unit_name")
@@ -1913,16 +1985,17 @@ fn run_sync_with_paths(paths: &ResolvedPaths) -> Result<()> {
         let share_errors = share_state_errors(&share_states);
         let all_shares_mounted = share_states.len() == model.shares.len()
             && share_states.iter().all(|entry| entry.mounted);
-        let payload_state = if listener_ready(&model.bind_addr, model.port) && !share_errors.is_empty() {
-            "degraded"
-        } else if process_count_matches(&processes)
-            && all_shares_mounted
-            && listener_ready(&model.bind_addr, model.port)
-        {
-            "running"
-        } else {
-            "reconciling"
-        };
+        let payload_state =
+            if listener_ready(&model.bind_addr, model.port) && !share_errors.is_empty() {
+                "degraded"
+            } else if process_count_matches(&processes)
+                && all_shares_mounted
+                && listener_ready(&model.bind_addr, model.port)
+            {
+                "running"
+            } else {
+                "reconciling"
+            };
         if payload_state != "reconciling" {
             let last_error_text = if share_errors.is_empty() {
                 None
@@ -1935,7 +2008,9 @@ fn run_sync_with_paths(paths: &ResolvedPaths) -> Result<()> {
                     .and_then(Value::as_u64)
                     .or_else(|| Some(now_ms()))
             } else {
-                previous.get("last_success_at_unix_ms").and_then(Value::as_u64)
+                previous
+                    .get("last_success_at_unix_ms")
+                    .and_then(Value::as_u64)
             };
             let mut payload = build_runtime_payload(
                 paths,
@@ -2006,7 +2081,11 @@ fn run_sync_with_paths(paths: &ResolvedPaths) -> Result<()> {
         paths,
         Some(&model),
         Some(&desired_hash),
-        if share_errors.is_empty() { "running" } else { "degraded" },
+        if share_errors.is_empty() {
+            "running"
+        } else {
+            "degraded"
+        },
         last_error_text.as_deref(),
         &share_states,
         &processes,
@@ -2188,10 +2267,16 @@ mod tests {
 
     #[test]
     fn normalize_gateway_endpoint_handles_wildcards_and_ipv6() {
-        assert_eq!(normalize_gateway_endpoint("0.0.0.0:61080"), "127.0.0.1:61080");
+        assert_eq!(
+            normalize_gateway_endpoint("0.0.0.0:61080"),
+            "127.0.0.1:61080"
+        );
         assert_eq!(normalize_gateway_endpoint("*:61080"), "127.0.0.1:61080");
         assert_eq!(normalize_gateway_endpoint("[::]:61080"), "[::1]:61080");
-        assert_eq!(normalize_gateway_endpoint("localhost:61080"), "localhost:61080");
+        assert_eq!(
+            normalize_gateway_endpoint("localhost:61080"),
+            "localhost:61080"
+        );
     }
 
     #[test]
@@ -2201,7 +2286,10 @@ mod tests {
         assert_eq!(one, two);
         assert!(one.starts_with("ccbg-smb-sidecar-rclone-root-share-01-"));
         assert!(one.ends_with(".service"));
-        assert_eq!(managed_unit_name("smbd", None), "ccbg-smb-sidecar-smbd.service");
+        assert_eq!(
+            managed_unit_name("smbd", None),
+            "ccbg-smb-sidecar-smbd.service"
+        );
     }
 
     #[test]
@@ -2238,7 +2326,11 @@ mod tests {
             serde_json::from_value(payload).expect("deserialize mutated control plane");
         let error = build_sidecar_model(&paths, &env_values, &control_plane)
             .expect_err("model should reject missing password");
-        assert!(error.to_string().contains("SMB user is missing id/username/password"));
+        assert!(
+            error
+                .to_string()
+                .contains("SMB user is missing id/username/password")
+        );
     }
 
     #[test]
@@ -2251,7 +2343,11 @@ mod tests {
             serde_json::from_value(payload).expect("deserialize mutated control plane");
         let error = build_sidecar_model(&paths, &env_values, &control_plane)
             .expect_err("model should reject unknown application");
-        assert!(error.to_string().contains("references unknown application missing-app"));
+        assert!(
+            error
+                .to_string()
+                .contains("references unknown application missing-app")
+        );
     }
 
     #[test]
@@ -2354,7 +2450,13 @@ mod tests {
         three.last_error = Some("smbd listener failed".to_string());
 
         let errors = share_state_errors(&[one, two, three]);
-        assert_eq!(errors, vec!["need /dev/fuse".to_string(), "smbd listener failed".to_string()]);
+        assert_eq!(
+            errors,
+            vec![
+                "need /dev/fuse".to_string(),
+                "smbd listener failed".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -2382,7 +2484,10 @@ mod tests {
             &processes,
             Some(123456),
         );
-        assert_eq!(payload["runtime_root"], paths.state_root.display().to_string());
+        assert_eq!(
+            payload["runtime_root"],
+            paths.state_root.display().to_string()
+        );
         assert_eq!(payload["enabled_share_count"], 1);
         assert_eq!(payload["mounted_share_count"], 1);
         assert_eq!(payload["process_count"], 0);
@@ -2418,7 +2523,10 @@ mod tests {
             &[sample_process_state()],
             None,
         );
-        assert_eq!(payload["listener"], format!("{}:{}", model.bind_addr, model.port));
+        assert_eq!(
+            payload["listener"],
+            format!("{}:{}", model.bind_addr, model.port)
+        );
         assert_eq!(payload["listener_ready"], false);
     }
 
@@ -2468,8 +2576,8 @@ mod tests {
         write_runtime_files(&model).expect("runtime files should write");
         prepare_samba_runtime_tree(&model).expect("runtime tree should prepare");
 
-        let rclone_conf = fs::read_to_string(&model.rclone_conf_path)
-            .expect("rclone conf should exist");
+        let rclone_conf =
+            fs::read_to_string(&model.rclone_conf_path).expect("rclone conf should exist");
         let smb_conf = fs::read_to_string(&model.smb_conf_path).expect("smb conf should exist");
         assert!(rclone_conf.contains("[ccbg-root]"));
         assert!(smb_conf.contains("[CCBGRoot]"));
@@ -2501,8 +2609,7 @@ mod tests {
         assert_eq!(status["state"], "disabled");
         assert_eq!(status["mode"], "host_process");
 
-        let metadata_raw =
-            fs::read_to_string(&paths.metadata_file).expect("metadata should exist");
+        let metadata_raw = fs::read_to_string(&paths.metadata_file).expect("metadata should exist");
         let metadata: Value = serde_json::from_str(&metadata_raw).expect("metadata should parse");
         assert_eq!(metadata["state"], "disabled");
     }
@@ -2527,8 +2634,7 @@ mod tests {
         let status: Value = serde_json::from_str(&status_raw).expect("status should parse");
         assert_eq!(status["state"], "stopped");
 
-        let metadata_raw =
-            fs::read_to_string(&paths.metadata_file).expect("metadata should exist");
+        let metadata_raw = fs::read_to_string(&paths.metadata_file).expect("metadata should exist");
         let metadata: Value = serde_json::from_str(&metadata_raw).expect("metadata should parse");
         assert_eq!(metadata["state"], "stopped");
     }

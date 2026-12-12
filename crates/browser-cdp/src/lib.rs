@@ -2730,7 +2730,10 @@ mod tests {
         // wait for pair 2 uses a floor that excludes pair 1's request.
         state.mark_request_checkpoint();
         let floor2 = state.request_floor_sequence.expect("pair 2 checkpoint");
-        assert_eq!(floor2, 1, "pair 2 floor is pair 1's last sequence, not its own");
+        assert_eq!(
+            floor2, 1,
+            "pair 2 floor is pair 1's last sequence, not its own"
+        );
         assert!(apply_event_state(
             &mut state,
             "Network.requestWillBeSent",
