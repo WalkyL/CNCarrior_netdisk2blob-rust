@@ -11,7 +11,7 @@
 
 | # | 任务 | 优先级 | 现状(核实) | 落点 |
 |---|------|------|------|------|
-| R1 | 工作区 `cargo fmt` 全量对齐 | P0 | **未通过**:`cargo fmt --all -- --check` 仍有 Diff(如 `crates/auth-broker/src/lib.rs:1133`) | 全 workspace |
+| R1 | 工作区 `cargo fmt` 全量对齐 | P0 | **已完成**(2026-12-13):`cargo fmt --all` 已提交 `c98e94e`,`--check` 通过 | 全 workspace |
 | R2 | 公网站点安装优先改版浏览器验收 | P0 | **部分**:`public/cloudflare/{index.html,install/index.html,data/install-catalog.json}` 在,本地静态检查过;浏览器人工验收未做 | `public/cloudflare/` |
 | R3 | Windows 真机后台常驻路径验收 | P0 | **部分**:`deploy/windows/{install.ps1,uninstall.ps1}` + `scripts/build-native-package.sh` 在;real-host(Scheduled Task)验收未做 | `deploy/windows/` |
 | R4 | macOS 真机 launchd 路径 + 签名/公证 | P0 | **部分**:`deploy/macos/{install.sh,online.agi2030.ccbg.gatewayd.plist.template,uninstall.sh}` 在;launchd real-host 验收未做;Gatekeeper 签名/公证未配置 | `deploy/macos/` |
@@ -103,3 +103,14 @@
 5. **每项验收**:① 达阈值变更过 `scripts/check-review-gate.py` 双审核(kimi-k3 + glm-5.3 @max);② 有测试/证据;③ 落 `docs/` 文档。
 
 > 说明:R1–R5 共 5 项为**发布就绪/高优先**;R6–R9 为打包发布;R10–R11 为互操作/回归。所有"未通过/部分"判定以本仓库源码与门禁为准,执行前请再核对。
+
+---
+
+## 5. 进展记录
+
+### 2026-12-13(本次本地推进)
+
+- **R1 已完成**:`cargo fmt --all` 全量对齐,`cargo fmt --all -- --check` 通过,`cargo check --workspace` 通过;提交 `c98e94e`。
+- **R2 本地部分已完成**:`scripts/check-cloudflare-public-fingerprint.py` 通过(产物哈希 `0438a5…`);浏览器人工验收仍待做。
+- **R8 python 部分已完成**:`catalog-lint.py`、`check-onedrive-parking.py`、`check-onedrive-restore-checklist.py`、`check-backup-restore-drill.py` 均通过;**修复了 `license-check.py` 门禁失败**(3 个源文件补 `SPDX/Copyright` 头 + `.cache` 加入 `SKIP_DIRS`),提交 `7625c28`;OpenWrt/容器 smoke(bash 部分)仍待做。
+- 待做:R3 Windows 真机(需本机安装确认)、R6 Homebrew/winget 渲染(需先定义渲染步骤)、R7 本地 RC、其余外部宿主/凭据项。
