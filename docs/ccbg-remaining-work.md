@@ -1,0 +1,105 @@
+# carrier-cloud-blob-gateway 侧剩余工作清单(执行交接)
+
+- 日期: 2026-12-13
+- 服务端: carrier-cloud-blob-gateway(`D:\workspaces\ccbg`,Rust workspace)
+- 依据: 阶段设计 `docs/roadmap.md` + 发布口径 `docs/windows-macos-public-site-rollout-todo.md` + 可靠性台账 `docs/reliability-remediation-todo.md`。本清单 = 发布口径应交付清单 + 数据面完成度,现状已按本仓库源码于 2026-12-13 重新核实(非照抄旧 TODO 快照)。
+- 治理: 本仓库 `scripts/check-review-gate.py`(达阈值变更须经 kimi-k3 + glm-5.3 @max 双审核)+ `scripts/check-release-ready.sh`(发布就绪门)。
+
+---
+
+## 0. 总览(11 项)
+
+| # | 任务 | 优先级 | 现状(核实) | 落点 |
+|---|------|------|------|------|
+| R1 | 工作区 `cargo fmt` 全量对齐 | P0 | **未通过**:`cargo fmt --all -- --check` 仍有 Diff(如 `crates/auth-broker/src/lib.rs:1133`) | 全 workspace |
+| R2 | 公网站点安装优先改版浏览器验收 | P0 | **部分**:`public/cloudflare/{index.html,install/index.html,data/install-catalog.json}` 在,本地静态检查过;浏览器人工验收未做 | `public/cloudflare/` |
+| R3 | Windows 真机后台常驻路径验收 | P0 | **部分**:`deploy/windows/{install.ps1,uninstall.ps1}` + `scripts/build-native-package.sh` 在;real-host(Scheduled Task)验收未做 | `deploy/windows/` |
+| R4 | macOS 真机 launchd 路径 + 签名/公证 | P0 | **部分**:`deploy/macos/{install.sh,online.agi2030.ccbg.gatewayd.plist.template,uninstall.sh}` 在;launchd real-host 验收未做;Gatekeeper 签名/公证未配置 | `deploy/macos/` |
+| R5 | 部署机 ccbg01 联通凭据刷新 | P0 | **未完成**(运维):`192.168.1.49` `RSP_CODE=1001 无效登录信息`,`readyz=503`/`ListBuckets=500`,需操作者刷新凭据 | 运维(仓库外) |
+| R6 | Homebrew/winget 模板渲染 + 发布 | P1 | **部分**:`packaging/homebrew/*.template`、`packaging/winget/*.template` 在;渲染 + dry-run lint 未做;发布未做 | `packaging/` |
+| R7 | 正式 release + 公网上传 + provenance 发布 | P1 | **部分**:`scripts/{release-local.sh,generate-release-provenance.py,render-cloudflare-public-release-metadata.py,sync-cloudflare-release-cache.sh}` 在;formal release/上传/发布未做 | `scripts/` + `public/cloudflare/` |
+| R8 | OpenWrt/容器包结构 smoke | P1 | **部分**:`deploy/openwrt/`、`deploy/lxc/` 在;fresh Task 3/4 证据未做 | `deploy/` |
+| R9 | `.43` release-candidate smoke | P1 | **未完成** | 发布/运维 |
+| R10 | SMB 聚合真机验证 | P2 | **未完成**:host-tooling/互操作限制,未声称通过 | `deploy/lxc/ccbg-smb-sidecar*` + `docs/smb-sidecar-host-test-matrix.md` |
+| R11 | 三家运营商完整真实读写回归 | P2 | **未完成**(运维):需实时凭据 + 新验收 | provider crates + 运维 |
+
+> 现状标记:未通过/未完成 = 源码或门禁判定未达;部分 = 脚本/产物已在仓库、真机或外部验收未做。Parking(默认不启用)与实验宿主不在本清单推进范围内。
+
+---
+
+## 1. P0(发布就绪 — 先做)
+
+### R1. 工作区 `cargo fmt` 全量对齐
+- **现状**:`cargo fmt --all -- --check` 不通过(至少 `crates/auth-broker/src/lib.rs:1133` 等;可靠性台账记录为 97 个 Diff in 段)。
+- **应做**:运行 `cargo fmt --all`,提交格式化变更;CI 门禁接 `--check`。
+- **落点**:全 workspace(以 `cargo fmt --all` 为准)。
+
+### R2. 公网站点安装优先改版浏览器验收
+- **现状**:`public/cloudflare/index.html`、`install/index.html`、`data/install-catalog.json` 已在;`scripts/check-cloudflare-public-fingerprint.py` 与本地静态检查通过;浏览器人工验收未做。
+- **应做**:打开 `carrier-disk-gateway.agi2030.online` `/` 与 `/install/` 人工验收首屏安装入口、无旧主题残留、移动端不溢出。
+- **落点**:`public/cloudflare/`。
+
+### R3. Windows 真机后台常驻路径验收
+- **现状**:`deploy/windows/install.ps1`(Scheduled Task `CCBG-GatewayD`)/`uninstall.ps1`、`scripts/build-native-package.sh` 在;real-host 验收未做。
+- **应做**:Windows 真机执行 `install.ps1` → `Get-ScheduledTask CCBG-GatewayD` + `Invoke-WebRequest http://127.0.0.1:61080/healthz`;卸载不删用户数据;token 不上命令行。
+- **落点**:`deploy/windows/`。
+
+### R4. macOS 真机 launchd 路径 + 签名/公证
+- **现状**:`deploy/macos/{install.sh,online.agi2030.ccbg.gatewayd.plist.template,uninstall.sh}` 在;launchd real-host 验收未做;Gatekeeper 签名/公证未配置。
+- **应做**:macOS 真机 `install.sh` → `launchctl print gui/$UID/online.agi2030.ccbg.gatewayd`;Admin HTML 从包内读;卸载不删用户数据;release 阶段补签名/公证。
+- **落点**:`deploy/macos/`。
+
+### R5. 部署机 ccbg01 联通凭据刷新(运维)
+- **现状**:`192.168.1.49`(ccbg01)联通凭据过期(`RSP_CODE=1001 无效登录信息`),`readyz=503`、`ListBuckets=500`;非部署回归,需操作者刷新凭据后才可接受 `readyz=200`/`ListBuckets=200`。
+- **应做**:操作者刷新 Unicom 凭据后复跑 `/healthz`、`/readyz`、`ListBuckets`。
+- **落点**:运维(仓库外),记录于 `docs/reliability-remediation-todo.md`。
+
+---
+
+## 2. P1(发布/打包 — 第二阶段)
+
+### R6. Homebrew/winget 模板渲染 + 发布
+- **现状**:`packaging/homebrew/carrier-cloud-blob-gateway.rb.template`、`packaging/winget/AGI2030.*.template`(3 件)在;真实 tag/SHA256 渲染 + dry-run lint 未做;发布未做。
+- **应做**:用真实 tag/SHA256 渲染模板,跑 dry-run lint;发布到 Homebrew/winget 源。
+- **落点**:`packaging/`。
+
+### R7. 正式 release + 公网上传 + provenance 发布
+- **现状**:`scripts/{release-local.sh,generate-release-provenance.py,render-cloudflare-public-release-metadata.py,sync-cloudflare-release-cache.sh}` 在;formal release、上传、provenance 发布未做。
+- **应做**:走正式 release 流程(打 tag + provenance + checksum),上传 release 资产,发布 provenance;更新 `public/cloudflare/.well-known/ccbg-provenance.json`。
+- **落点**:`scripts/` + `public/cloudflare/`。
+
+### R8. OpenWrt/容器包结构 smoke
+- **现状**:`deploy/openwrt/`(含 luci-app-ccbg)、`deploy/lxc/` 在;本轮无 fresh Task 3/4 证据。
+- **应做**:补 OpenWrt/容器包结构 smoke 证据(`scripts/check-release-ready.sh` 相关路径)。
+- **落点**:`deploy/openwrt/`、`deploy/lxc/`。
+
+### R9. `.43` release-candidate smoke
+- **现状**:未完成(此前记录为 pending)。
+- **应做**:对 `.43` RC 跑 health/Admin/browser smoke。
+- **落点**:发布/运维。
+
+---
+
+## 3. P2(互操作/回归 — 后续)
+
+### R10. SMB 聚合真机验证
+- **现状**:`deploy/lxc/ccbg-smb-sidecar{,.path,.service,.timer,.sh}` 在;host-tooling/互操作限制,未声称通过。
+- **应做**:真机验证 SMB 聚合(`docs/smb-sidecar-host-test-matrix.md`),确认互操作边界。
+- **落点**:`deploy/lxc/` + `docs/smb-sidecar-host-test-matrix.md`。
+
+### R11. 三家运营商完整真实读写回归
+- **现状**:本地测试覆盖真实目录列举/上传/下载/删除等;完整真实读写回归需实时凭据 + 新验收(联通/电信/移动)。
+- **应做**:操作者提供实时凭据后完成实际验收。
+- **落点**:provider crates + 运维。
+
+---
+
+## 4. 执行顺序与验收
+
+1. **先做 R1(格式化)**:它是所有后续 CI/门禁的地基,成本最低、跨面最大。
+2. **再 P0(R2–R5)**:R2/R3/R4 是发布就绪的关键真机/浏览器验收;R5 是运维阻塞项,可与 R2–R4 并行(需外部凭据)。
+3. **P1(R6–R9)**:打包与发布;R6/R7 可并行,R8/R9 需发布候选就绪。
+4. **P2(R10–R11)**:互操作与回归;需外部宿主/凭据。
+5. **每项验收**:① 达阈值变更过 `scripts/check-review-gate.py` 双审核(kimi-k3 + glm-5.3 @max);② 有测试/证据;③ 落 `docs/` 文档。
+
+> 说明:R1–R5 共 5 项为**发布就绪/高优先**;R6–R9 为打包发布;R10–R11 为互操作/回归。所有"未通过/部分"判定以本仓库源码与门禁为准,执行前请再核对。
