@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-CCBG-Commercial
+// Copyright (c) 2026 walky
 'use strict';
 'require view';
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-CCBG-Commercial
+# Copyright (c) 2026 walky
 # Local logic test for smoke.sh. Runs a mock HTTP server and exercises the
 # rewritten smoke.sh across healthy / degraded / dead / strict scenarios.
 set -uo pipefail

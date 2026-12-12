@@ -43,6 +43,7 @@ SOURCE_EXTENSIONS = {
 
 SKIP_DIRS = {
     ".git",
+    ".cache",
     "target",
     "__pycache__",
     ".pytest_cache",

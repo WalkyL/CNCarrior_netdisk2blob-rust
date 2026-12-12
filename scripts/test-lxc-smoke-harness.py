@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-CCBG-Commercial
+# Copyright (c) 2026 walky
 """Regression test for the LXC smoke harness exit semantics (finding #14).
 
 Copies deploy/lxc/_smoke_test.sh into a temporary directory alongside a
