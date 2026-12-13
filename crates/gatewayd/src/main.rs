@@ -22222,6 +22222,10 @@ fn build_backend(
                     resolve_token_source("CCBG_TELECOM"),
                     &credentials.token,
                 ),
+                refresh_token: resolve_optional_token_source(
+                    "CCBG_TELECOM_REFRESH",
+                    &credentials.refresh_token,
+                ),
                 outbound_ip_family: env_outbound_ip_family(
                     "CCBG_TELECOM_IP_FAMILY",
                     OutboundIpFamily::Auto,
@@ -22247,6 +22251,9 @@ fn build_backend(
                 family_id: credentials
                     .family_id
                     .or_else(|| env_opt("CCBG_TELECOM_FAMILY_ID")),
+                refresh_client_id: env_opt("CCBG_TELECOM_REFRESH_CLIENT_ID"),
+                refresh_on_error_substrings: env_opt("CCBG_TELECOM_REFRESH_ON_ERROR_SUBSTRINGS"),
+                refresh_url: env_opt("CCBG_TELECOM_REFRESH_URL"),
                 root_folder_id: credentials
                     .root_folder_id
                     .unwrap_or_else(|| env_or("CCBG_TELECOM_ROOT_FOLDER_ID", "-11")),
