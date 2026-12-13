@@ -117,3 +117,11 @@
 - **R7 本地部分已完成**(2026-12-13):`release-local.sh v0.1.13-rc1` 成功暂存本地 release candidate(复用已构建 LXC + Windows 产物,`CCBG_RELEASE_ALLOW_DIRTY=true` 绕开 WSL git CRLF 误报;经 `target/wsl-cargo-bin` 包装器改用 Windows cargo/rustc,因 WSL cargo 过旧无法解析 `resolver` workspace)。产出在 `target/release-local/v0.1.13-rc1/`:`ccbg-lxc-package.tar.gz`+`.sha256`、`ccbg-windows-x86_64.zip`+`.sha256`、`ccbg-checksums.txt`、`release-provenance.{json,md}`(fingerprint `ccbg-0.1.12-walky-20260630`,commit `302dbc8`,dirty False,provenance SHA256 `342afd…`)。**注意**:WSL git `core.autocrlf` 未设(默认 false)导致 DrvFs 挂载下对 CRLF 工作树误报 160 个文件修改;`git -c core.autocrlf=true status --porcelain` 为空,树实为干净。formal release/上传/发布需外部 + GitHub 令牌。
 - **R6 本地部分已完成**(2026-12-13):定义了渲染步骤 `scripts/render-package-manifests.py`(读 `.sha256` sidecar,替换 `{{VERSION}}/{{TAG}}/{{*_SHA256}}`,winget YAML 校验);对本地 RC 渲染 winget 3/3 通过(version `0.1.13`,tag `v0.1.13-rc1`,InstallerSha256 `e86672…`);Homebrew 因缺 macOS 产物(SHA256)被跳过(需 R4/Darwin host)。
 - 待做:R6 Homebrew 渲染(需 R4 macOS 产物)、正式 R7 发布(外部)、其余外部宿主/凭据项。
+
+### 2026-12-14(ccbg01 网络稳定性修复,运维)
+
+- **`.49` 容器网络修复完成**:`192.168.1.49`(CT 104 `ccbg01`)此前局域网不可达(`ERR_CONNECTION_TIMED_OUT`)。根因:`/etc/network/interfaces` 含坏的 `iface eth0 inet6 dhcp` 段,开机(2026-11-07)`ifup` 报 `Could not get a link-local address` → `networking.service` 进入 `failed` → `dhclient` 停止;IPv4 租约(2026-11-10 续租)于 2026-11-13 过期,容器近 1 个月无 IP(网关进程在 `0.0.0.0` 存活、`/healthz` 200,但局域网不可达)。
+- **修复(持久)**:eth0 改静态 `192.168.1.49/24`(网关 `192.168.1.1`),删除坏的 `inet6 dhcp` 段,去掉 `dns-nameservers`(容器无 resolvconf,`/etc/resolv.conf` 已有 `nameserver 192.168.1.1`);原配置备份于容器 `/etc/network/interfaces.bak-20261213-164317`。
+- **验证**:`networking.service` `active`、0 个 failed 单元、eth0 静态 `.49`、默认路由 `via 192.168.1.1`、ping 网关 0% 丢包;从本机 TCP `61081`/`61080` 可达,`http://192.168.1.49:61081/login` → HTTP 200 "CCBG Admin Login"。
+- **说明**:无代码/二进制变更(仍 `gatewayd 0.1.12`,`e9663be…`);不再依赖 DHCP(重启后仍以静态 `.49` 拉起);路由器已为该 MAC 保留 `.49`,静态无冲突。已记录于 `docs/reliability-remediation-todo.md`(提交 `0e0d4c5`)。
+- **未涉及**:R5 联通凭据过期(`RSP_CODE=1001` → `readyz=503`)仍为唯一数据面缺口,需运维刷新凭据。
