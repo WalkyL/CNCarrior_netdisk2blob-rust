@@ -76,8 +76,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def run_git(*args: str, cwd: Path = PROJECT_ROOT) -> str:
+    # Decode as UTF-8: git emits UTF-8 bytes, and the project mandates strict
+    # UTF-8 source/docs (some diffs carry Chinese comments). Windows' locale
+    # codec (cp1252) otherwise raises UnicodeDecodeError on multi-byte text.
     result = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, check=False
+        ["git", *args], cwd=cwd, capture_output=True, text=True,
+        encoding="utf-8", check=False,
     )
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
