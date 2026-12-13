@@ -1,0 +1,79 @@
+{
+  "model": "kimi-k3",
+  "base_url": "https://token.sensenova.cn/v1",
+  "outcome": "completed",
+  "prompt_sha256": "dab83165c83b6908c970438c79bebc4b7069c2102ada8af05846768433069b1d",
+  "path": "/responses",
+  "request_shape": {
+    "model": "kimi-k3",
+    "max_output_tokens": 131072,
+    "stream": true,
+    "store": false
+  },
+  "http_status": 200,
+  "terminal": "response.completed",
+  "review": {
+    "decision": "REJECT",
+    "findings": [
+      {
+        "severity": "major",
+        "location": "docs/ccbg-remaining-work.md:139-145 and docs/reliability-remediation-todo.md:263-271 (both new 2026-12-14 telecom entries)",
+        "issue": "The mandatory change documentation describes identifiers that no longer exist in the merged code. Both entries say family call sites use `effective_token()` and that the adapter gains `token_cache: Mutex<Option<TelecomTokenPair>>`, but the review-fix round renamed `effective_token` -> `effective_access_token` and replaced `TelecomTokenPair` with the shared `blob_core::TokenPair`. The design narrative is correct, but anyone grepping the tree for the documented names finds nothing. This violates §2a traceability (docs must make the change traceable without chat history) and criterion 6 (no confusing renames: the rename landed without updating the prose that references the old names).",
+        "suggestion": "Update both entries: `effective_token()` -> `effective_access_token()`; `Mutex<Option<TelecomTokenPair>>` -> `Mutex<Option<blob_core::TokenPair>>` (shared with provider-unicom). One-line edit in each file."
+      },
+      {
+        "severity": "minor",
+        "location": "scripts/check-review-gate.py:79-85",
+        "issue": "The UTF-8 decoding fix for `run_git` is an unrelated tooling change bundled into a telecom-refresh feature commit. It is defensible (this diff itself carries Chinese text that crashes cp1252 locales), but neither the change description nor any doc entry mentions it, which weakens goal fidelity and makes the commit harder to audit.",
+        "suggestion": "Either split it into its own commit, or add one line to the change summary / docs noting the review-gate script now forces UTF-8 decoding for git output."
+      },
+      {
+        "severity": "minor",
+        "location": "crates/provider-telecom/src/lib.rs, refresh_access_token (persist call site, ~end of fn)",
+        "issue": "`if self.persist_refreshed_tokens(&pair).is_err() { /* comment */ }` silently discards the persistence error with no log or metric. An operator whose token dir is read-only gets a healthy-looking gateway that loses the rotated token on restart, with no signal. It also deliberately diverges from provider-unicom, which propagates the same error (`self.persist_refreshed_tokens(&pair)?;`), so the two 'consistent' refresh implementations now disagree on failure semantics without that divergence being recorded in docs.",
+        "suggestion": "Keep the best-effort policy but emit a `tracing::warn!` (or the crate's established logging) with the path and error before swallowing it, and note the intentional unicom/telecom divergence in the reliability doc entry."
+      },
+      {
+        "severity": "minor",
+        "location": "config/example.env:231-241",
+        "issue": "The comment '下列参数可覆盖默认值，一般无需修改。' is placed directly above the whole five-variable block, so it wrongly implies CCBG_TELECOM_REFRESH_TOKEN/_FILE are optional overrides with defaults; in fact those two are the enablement switch described one sentence earlier and have no default. Slightly ambiguous register for a config contract doc.",
+        "suggestion": "Move the '下列参数可覆盖默认值' sentence to sit above only CCBG_TELECOM_REFRESH_CLIENT_ID / _ON_ERROR_SUBSTRINGS / _URL, or reword to '下列三项可覆盖默认值'."
+      },
+      {
+        "severity": "minor",
+        "location": "crates/provider-telecom/src/lib.rs, write_token_file (~3953-3963)",
+        "issue": "The write-error arm reports 'failed to write token file {path}' but the failing operation targets `{path}.tmp`; only the rename arm fails on `path` itself. Misattributed path in a credential-persistence error makes on-call diagnosis slower.",
+        "suggestion": "Use the temp path in the write arm's message (e.g. 'failed to write token file {tmp_path}: {error}'), keep `{path}` in the rename arm."
+      },
+      {
+        "severity": "minor",
+        "location": "docs/reliability-remediation-todo.md, deployed-to-.49 line (~269)",
+        "issue": "The deployment record truncates the binary hash: 'sha `16502ade…`'. An audit/handoff record with an elided hash cannot be verified against the artifact later, which undercuts the traceability purpose of the entry.",
+        "suggestion": "Record the full sha256 (or a clearly-labeled short sha plus the full one) for the deployed binary."
+      },
+      {
+        "severity": "minor",
+        "location": "crates/provider-telecom/src/lib.rs, refresh_access_token request builder (~line 862)",
+        "issue": "`.header(REFERER, \"https://open.e.189.cn\")` is an inline magic literal in a change that explicitly hoisted every other protocol constant (form fields, grant type, format, URLs) into module consts. Inconsistent with the change's own cleanup and with the review criterion on magic strings.",
+        "suggestion": "Add a `TELECOM_REFRESH_REFERER` (or derive it from the refresh URL host) const next to the other refresh consts."
+      },
+      {
+        "severity": "minor",
+        "location": "crates/provider-telecom/src/lib.rs, tests module",
+        "issue": "Only the happy path (stale token -> refresh -> retry) is tested. Two behaviors the first-round fixes explicitly introduced have no coverage: (a) cache-first reuse of a rotated refresh token on a second expiry when the backing source is Static, and (b) best-effort persistence (read-only token dir must not fail a successful refresh). provider-unicom already has a rotation-cache test, so parity is expected.",
+        "suggestion": "Add two tests: (a) second expiry after a refresh uses the rotated refresh token from token_cache (assert second refresh body carries 'fresh-refresh-token'); (b) file-source persist failure still returns the refreshed access token and serves the retry."
+      }
+    ],
+    "summary": "The implementation itself is sound: the wrapper/_once split, cache-first effective token, json_lookup_code numeric/string handling, single-retry semantics, atomic token-file writes, const-ized protocol strings, and env-gated serde-default config all mirror the provider-unicom template faithfully, the shared blob_core::TokenPair removes the duplication correctly, memory behavior is unchanged (responses were already fully buffered), the test proves the stale->refresh->retry sequence with correct form fields, and prose is in a rigorous register throughout. However, the mandatory documentation was not brought up to date with the review-fix round: both new docs entries reference `effective_token()` and `TelecomTokenPair`, names the merged code no longer contains (renamed to `effective_access_token` and consolidated into `blob_core::TokenPair`), which fails §2a traceability and the no-confusing-renames criterion — a major finding under the frozen gate. The remaining findings are minor (bundled review-gate UTF-8 fix, silently swallowed persist error that diverges from unicom, ambiguous example.env sentence, misattributed tmp-path error, elided deployment sha, one magic Referer literal, and two untested fix behaviors). Fix the doc identifiers (and ideally the minors) and this is approvable."
+  },
+  "answer_text": "{\n  \"decision\": \"REJECT\",\n  \"findings\": [\n    {\n      \"severity\": \"major\",\n      \"location\": \"docs/ccbg-remaining-work.md:139-145 and docs/reliability-remediation-todo.md:263-271 (both new 2026-12-14 telecom entries)\",\n      \"issue\": \"The mandatory change documentation describes identifiers that no longer exist in the merged code. Both entries say family call sites use `effective_token()` and that the adapter gains `token_cache: Mutex<Option<TelecomTokenPair>>`, but the review-fix round renamed `effective_token` -> `effective_access_token` and replaced `TelecomTokenPair` with the shared `blob_core::TokenPair`. The design narrative is correct, but anyone grepping the tree for the documented names finds nothing. This violates §2a traceability (docs must make the change traceable without chat history) and criterion 6 (no confusing renames: the rename landed without updating the prose that references the old names).\",\n      \"suggestion\": \"Update both entries: `effective_token()` -> `effective_access_token()`; `Mutex<Option<TelecomTokenPair>>` -> `Mutex<Option<blob_core::TokenPair>>` (shared with provider-unicom). One-line edit in each file.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"location\": \"scripts/check-review-gate.py:79-85\",\n      \"issue\": \"The UTF-8 decoding fix for `run_git` is an unrelated tooling change bundled into a telecom-refresh feature commit. It is defensible (this diff itself carries Chinese text that crashes cp1252 locales), but neither the change description nor any doc entry mentions it, which weakens goal fidelity and makes the commit harder to audit.\",\n      \"suggestion\": \"Either split it into its own commit, or add one line to the change summary / docs noting the review-gate script now forces UTF-8 decoding for git output.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"location\": \"crates/provider-telecom/src/lib.rs, refresh_access_token (persist call site, ~end of fn)\",\n      \"issue\": \"`if self.persist_refreshed_tokens(&pair).is_err() { /* comment */ }` silently discards the persistence error with no log or metric. An operator whose token dir is read-only gets a healthy-looking gateway that loses the rotated token on restart, with no signal. It also deliberately diverges from provider-unicom, which propagates the same error (`self.persist_refreshed_tokens(&pair)?;`), so the two 'consistent' refresh implementations now disagree on failure semantics without that divergence being recorded in docs.\",\n      \"suggestion\": \"Keep the best-effort policy but emit a `tracing::warn!` (or the crate's established logging) with the path and error before swallowing it, and note the intentional unicom/telecom divergence in the reliability doc entry.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"location\": \"config/example.env:231-241\",\n      \"issue\": \"The comment '下列参数可覆盖默认值，一般无需修改。' is placed directly above the whole five-variable block, so it wrongly implies CCBG_TELECOM_REFRESH_TOKEN/_FILE are optional overrides with defaults; in fact those two are the enablement switch described one sentence earlier and have no default. Slightly ambiguous register for a config contract doc.\",\n      \"suggestion\": \"Move the '下列参数可覆盖默认值' sentence to sit above only CCBG_TELECOM_REFRESH_CLIENT_ID / _ON_ERROR_SUBSTRINGS / _URL, or reword to '下列三项可覆盖默认值'.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"location\": \"crates/provider-telecom/src/lib.rs, write_token_file (~3953-3963)\",\n      \"issue\": \"The write-error arm reports 'failed to write token file {path}' but the failing operation targets `{path}.tmp`; only the rename arm fails on `path` itself. Misattributed path in a credential-persistence error makes on-call diagnosis slower.\",\n      \"suggestion\": \"Use the temp path in the write arm's message (e.g. 'failed to write token file {tmp_path}: {error}'), keep `{path}` in the rename arm.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"location\": \"docs/reliability-remediation-todo.md, deployed-to-.49 line (~269)\",\n      \"issue\": \"The deployment record truncates the binary hash: 'sha `16502ade…`'. An audit/handoff record with an elided hash cannot be verified against the artifact later, which undercuts the traceability purpose of the entry.\",\n      \"suggestion\": \"Record the full sha256 (or a clearly-labeled short sha plus the full one) for the deployed binary.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"location\": \"crates/provider-telecom/src/lib.rs, refresh_access_token request builder (~line 862)\",\n      \"issue\": \"`.header(REFERER, \\\"https://open.e.189.cn\\\")` is an inline magic literal in a change that explicitly hoisted every other protocol constant (form fields, grant type, format, URLs) into module consts. Inconsistent with the change's own cleanup and with the review criterion on magic strings.\",\n      \"suggestion\": \"Add a `TELECOM_REFRESH_REFERER` (or derive it from the refresh URL host) const next to the other refresh consts.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"location\": \"crates/provider-telecom/src/lib.rs, tests module\",\n      \"issue\": \"Only the happy path (stale token -> refresh -> retry) is tested. Two behaviors the first-round fixes explicitly introduced have no coverage: (a) cache-first reuse of a rotated refresh token on a second expiry when the backing source is Static, and (b) best-effort persistence (read-only token dir must not fail a successful refresh). provider-unicom already has a rotation-cache test, so parity is expected.\",\n      \"suggestion\": \"Add two tests: (a) second expiry after a refresh uses the rotated refresh token from token_cache (assert second refresh body carries 'fresh-refresh-token'); (b) file-source persist failure still returns the refreshed access token and serves the retry.\"\n    }\n  ],\n  \"summary\": \"The implementation itself is sound: the wrapper/_once split, cache-first effective token, json_lookup_code numeric/string handling, single-retry semantics, atomic token-file writes, const-ized protocol strings, and env-gated serde-default config all mirror the provider-unicom template faithfully, the shared blob_core::TokenPair removes the duplication correctly, memory behavior is unchanged (responses were already fully buffered), the test proves the stale->refresh->retry sequence with correct form fields, and prose is in a rigorous register throughout. However, the mandatory documentation was not brought up to date with the review-fix round: both new docs entries reference `effective_token()` and `TelecomTokenPair`, names the merged code no longer contains (renamed to `effective_access_token` and consolidated into `blob_core::TokenPair`), which fails §2a traceability and the no-confusing-renames criterion — a major finding under the frozen gate. The remaining findings are minor (bundled review-gate UTF-8 fix, silently swallowed persist error that diverges from unicom, ambiguous example.env sentence, misattributed tmp-path error, elided deployment sha, one magic Referer literal, and two untested fix behaviors). Fix the doc identifiers (and ideally the minors) and this is approvable.\"\n}",
+  "attempt_count": 2,
+  "retries": [
+    {
+      "attempt": 1,
+      "http_status": 429,
+      "wait_seconds": 5.0
+    }
+  ],
+  "seconds": 338.94
+}

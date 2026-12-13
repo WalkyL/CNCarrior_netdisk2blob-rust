@@ -1,0 +1,57 @@
+{
+  "model": "glm-5.3",
+  "base_url": "https://token.sensenova.cn/v1",
+  "outcome": "completed",
+  "prompt_sha256": "7ac29096f103f00c23d25fe1aef30514634d1150cc74b30e5663e5ff9f967b23",
+  "path": "/chat/completions",
+  "request_shape": {
+    "model": "glm-5.3",
+    "max_tokens": 65536,
+    "stream": false,
+    "reasoning_effort": "max",
+    "response_format": {
+      "type": "json_object"
+    }
+  },
+  "http_status": 200,
+  "finish_reason": "stop",
+  "review": {
+    "decision": "REJECT",
+    "findings": [
+      {
+        "severity": "major",
+        "location": "crates/provider-telecom/src/lib.rs:~3958 (doc comment on `refresh_error_substrings_for`)",
+        "issue": "The doc comment on `refresh_error_substrings_for` begins with two lines copied verbatim from the removed `write_token_file` doc ('Writes a token to a file-backed source, with a trailing newline so the existing `TokenSource::load` trim semantics still apply.'). Those lines describe file-writing side effects the function does not have; it parses config substrings. This is a copy-paste leftover from the blob-core extraction and produces actively misleading documentation, which the project's own review precedent (round-2 major for stale doc identifiers) treats as a major defect.",
+        "suggestion": "Delete the two stray lines so the doc comment starts at 'Precomputes the expiry substrings once at adapter construction.' and add a doc test or comment check if desired; verify no other paste artifacts from the moved `write_token_file` remain in either provider."
+      },
+      {
+        "severity": "minor",
+        "location": "crates/provider-telecom/src/lib.rs:~6331 (`family_list_auto_refreshes_on_invalid_session_key`) vs ~6425 (`refresh_test_adapter`)",
+        "issue": "The first refresh test hand-builds a ~35-line `TelecomConfig` that is field-for-field identical to the adjacent `refresh_test_adapter` helper added in the same diff — copy-paste duplication in test scaffolding.",
+        "suggestion": "Replace the inline config in `family_list_auto_refreshes_on_invalid_session_key` with `refresh_test_adapter(&server)` and keep the assertions."
+      },
+      {
+        "severity": "minor",
+        "location": "crates/provider-telecom/src/lib.rs:~1197 (`send_get_json_once`) and ~1265 (`send_signed_form_value_once`) via `refreshable_res_code_error`",
+        "issue": "When `refresh_token` is configured, an expiry-like `res_code` on an unsigned (personal-scope) call is surfaced as a new `Upstream` error from `_once` before the caller's `ensure_success_code` runs, so the 'personal scope unchanged' claim holds only when refresh is unconfigured; the personal failure mode is the same but the error text/path shifts.",
+        "suggestion": "Gate `refreshable_res_code_error` on `signed_token.is_some()` in `send_get_json_once` (the wrapper only refreshes signed calls anyway), or amend the docs to state the personal-scope error message changes when refresh is configured."
+      },
+      {
+        "severity": "minor",
+        "location": "crates/provider-telecom/src/lib.rs:~805 (`refresh_access_token`)",
+        "issue": "No single-flight: two concurrent family calls that both hit expiry can each run `refresh_access_token`; if they interleave before the cache write, the loser refreshes with an already-rotated refresh token and surfaces 'auto-refresh also failed' even though a fresh token is already in the cache. Bounded (one refresh per request) and consistent with the unicom template, but a robustness gap.",
+        "suggestion": "Serialize the refresh critical section (e.g., a dedicated tokio::sync::Mutex or a cache-generation recheck before issuing the refresh POST), or on refresh failure retry once with `effective_access_token()` if the cache was refreshed by another task."
+      },
+      {
+        "severity": "minor",
+        "location": "crates/blob-core/src/lib.rs:~511 (`write_token_file`)",
+        "issue": "Temp-file + rename without `sync_all` does not fully guarantee the doc's claim across power loss: on some filesystems the rename can be persisted before the file data, leaving an empty/partial credential file at the final path. Process-crash atomicity is covered; power-loss atomicity is not.",
+        "suggestion": "Either open the temp file, `write_all`, `sync_all`, then rename (and optionally fsync the directory), or weaken the doc comment to claim atomicity against process crashes only, which matches the credential-cache use case."
+      }
+    ],
+    "summary": "The change is architecturally sound and consistent with the frozen contract and the unicom precedent: goal fidelity is good (family-scope refresh only, personal scope untouched behaviorally), cohesion is improved by consolidating TokenPair and token persistence into blob-core with the correct dependency direction, refresh is fully config-gated, allocations are bounded (single Mutex cache, precomputed substrings, one retry), naming matches provider-unicom, and env/docs coverage including example.env is complete, with meaningful tests covering happy path, HTTP 401, non-matching res_code, and refresh failure. However, one major defect remains: the doc comment on `refresh_error_substrings_for` carries two copy-pasted lines from the removed `write_token_file` doc and misdescribes the function as writing token files — exactly the class of copy-paste/documentation defect this gate rejected in earlier rounds, so the change cannot merge until it is fixed. The remaining findings (duplicated test config, personal-scope error-path nuance when refresh is configured, missing refresh single-flight, and the fsync caveat on atomic token writes) are minor and can be addressed in the same or a follow-up change."
+  },
+  "answer_text": "{\"decision\":\"REJECT\",\"findings\":[{\"severity\":\"major\",\"location\":\"crates/provider-telecom/src/lib.rs:~3958 (doc comment on `refresh_error_substrings_for`)\",\"issue\":\"The doc comment on `refresh_error_substrings_for` begins with two lines copied verbatim from the removed `write_token_file` doc ('Writes a token to a file-backed source, with a trailing newline so the existing `TokenSource::load` trim semantics still apply.'). Those lines describe file-writing side effects the function does not have; it parses config substrings. This is a copy-paste leftover from the blob-core extraction and produces actively misleading documentation, which the project's own review precedent (round-2 major for stale doc identifiers) treats as a major defect.\",\"suggestion\":\"Delete the two stray lines so the doc comment starts at 'Precomputes the expiry substrings once at adapter construction.' and add a doc test or comment check if desired; verify no other paste artifacts from the moved `write_token_file` remain in either provider.\"},{\"severity\":\"minor\",\"location\":\"crates/provider-telecom/src/lib.rs:~6331 (`family_list_auto_refreshes_on_invalid_session_key`) vs ~6425 (`refresh_test_adapter`)\",\"issue\":\"The first refresh test hand-builds a ~35-line `TelecomConfig` that is field-for-field identical to the adjacent `refresh_test_adapter` helper added in the same diff — copy-paste duplication in test scaffolding.\",\"suggestion\":\"Replace the inline config in `family_list_auto_refreshes_on_invalid_session_key` with `refresh_test_adapter(&server)` and keep the assertions.\"},{\"severity\":\"minor\",\"location\":\"crates/provider-telecom/src/lib.rs:~1197 (`send_get_json_once`) and ~1265 (`send_signed_form_value_once`) via `refreshable_res_code_error`\",\"issue\":\"When `refresh_token` is configured, an expiry-like `res_code` on an unsigned (personal-scope) call is surfaced as a new `Upstream` error from `_once` before the caller's `ensure_success_code` runs, so the 'personal scope unchanged' claim holds only when refresh is unconfigured; the personal failure mode is the same but the error text/path shifts.\",\"suggestion\":\"Gate `refreshable_res_code_error` on `signed_token.is_some()` in `send_get_json_once` (the wrapper only refreshes signed calls anyway), or amend the docs to state the personal-scope error message changes when refresh is configured.\"},{\"severity\":\"minor\",\"location\":\"crates/provider-telecom/src/lib.rs:~805 (`refresh_access_token`)\",\"issue\":\"No single-flight: two concurrent family calls that both hit expiry can each run `refresh_access_token`; if they interleave before the cache write, the loser refreshes with an already-rotated refresh token and surfaces 'auto-refresh also failed' even though a fresh token is already in the cache. Bounded (one refresh per request) and consistent with the unicom template, but a robustness gap.\",\"suggestion\":\"Serialize the refresh critical section (e.g., a dedicated tokio::sync::Mutex or a cache-generation recheck before issuing the refresh POST), or on refresh failure retry once with `effective_access_token()` if the cache was refreshed by another task.\"},{\"severity\":\"minor\",\"location\":\"crates/blob-core/src/lib.rs:~511 (`write_token_file`)\",\"issue\":\"Temp-file + rename without `sync_all` does not fully guarantee the doc's claim across power loss: on some filesystems the rename can be persisted before the file data, leaving an empty/partial credential file at the final path. Process-crash atomicity is covered; power-loss atomicity is not.\",\"suggestion\":\"Either open the temp file, `write_all`, `sync_all`, then rename (and optionally fsync the directory), or weaken the doc comment to claim atomicity against process crashes only, which matches the credential-cache use case.\"}],\"summary\":\"The change is architecturally sound and consistent with the frozen contract and the unicom precedent: goal fidelity is good (family-scope refresh only, personal scope untouched behaviorally), cohesion is improved by consolidating TokenPair and token persistence into blob-core with the correct dependency direction, refresh is fully config-gated, allocations are bounded (single Mutex cache, precomputed substrings, one retry), naming matches provider-unicom, and env/docs coverage including example.env is complete, with meaningful tests covering happy path, HTTP 401, non-matching res_code, and refresh failure. However, one major defect remains: the doc comment on `refresh_error_substrings_for` carries two copy-pasted lines from the removed `write_token_file` doc and misdescribes the function as writing token files — exactly the class of copy-paste/documentation defect this gate rejected in earlier rounds, so the change cannot merge until it is fixed. The remaining findings (duplicated test config, personal-scope error-path nuance when refresh is configured, missing refresh single-flight, and the fsync caveat on atomic token writes) are minor and can be addressed in the same or a follow-up change.\"}",
+  "attempt_count": 1,
+  "seconds": 213.4
+}

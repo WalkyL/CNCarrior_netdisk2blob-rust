@@ -1,0 +1,1286 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 646522e..228509c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1426,6 +1426,7 @@ dependencies = [
+  "sha1",
+  "tempfile",
+  "tokio",
++ "tracing",
+ ]
+ 
+ [[package]]
+diff --git a/config/example.env b/config/example.env
+index 336bc65..9f160d1 100644
+--- a/config/example.env
++++ b/config/example.env
+@@ -228,6 +228,16 @@ CCBG_TELECOM_UPLOAD_PART_SIZE_BYTES=10485760
+ CCBG_TELECOM_ROOT_PREFIX=
+ CCBG_TELECOM_MAX_SINGLE_UPLOAD_BYTES=
+ CCBG_TELECOM_MAX_SINGLE_DOWNLOAD_BYTES=
++# 电信家庭空间 Access Token 自动刷新（可选）。
++# 配置 CCBG_TELECOM_REFRESH_TOKEN 或 CCBG_TELECOM_REFRESH_TOKEN_FILE 后，
++# 家庭空间请求遇到 token 过期会先调用 OpenAPI refreshToken.do 刷新一次再重试；
++# 不配置则保持原有"由操作员重新抓取会话"的行为。
++# 下列参数可覆盖默认值，一般无需修改。
++CCBG_TELECOM_REFRESH_TOKEN=
++CCBG_TELECOM_REFRESH_TOKEN_FILE=
++CCBG_TELECOM_REFRESH_CLIENT_ID=9317140619
++CCBG_TELECOM_REFRESH_ON_ERROR_SUBSTRINGS=HTTP 401,InvalidSessionKey,UserInvalidOpenToken,userSessionBO is null,token expired,invalid_token
++CCBG_TELECOM_REFRESH_URL=https://open.e.189.cn/api/oauth2/refreshToken.do
+ 
+ # 中国移动云盘
+ CCBG_MOBILE_BASE_URL=https://yun.139.com
+diff --git a/crates/blob-core/src/lib.rs b/crates/blob-core/src/lib.rs
+index b7517c6..2068033 100644
+--- a/crates/blob-core/src/lib.rs
++++ b/crates/blob-core/src/lib.rs
+@@ -497,6 +497,53 @@ pub enum TokenSource {
+     Static { bearer: String },
+ }
+ 
++/// Provider-agnostic OAuth access/refresh token pair, shared across carrier
++/// providers that implement automatic token refresh (provider-unicom,
++/// provider-telecom). `refresh_token` is `None` when the provider protocol
++/// does not rotate it (or it was not captured).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct TokenPair {
++    pub access_token: String,
++    pub refresh_token: Option<String>,
++}
++
++/// Atomically writes a token value (with a trailing newline) to a file-backed
++/// token source path. The temp-file + rename keeps a process crash mid-write
++/// from leaving a truncated credential file that the gateway reads on restart.
++/// This is process-crash atomic, not power-loss atomic: a power loss between
++/// the rename and the data reaching stable storage may still leave an empty or
++/// partial file, which `TokenSource::load` treats as an absent token and the
++/// gateway re-recovers on the next refresh.
++pub fn write_token_file(path: &str, token: &str) -> Result<(), BlobError> {
++    let tmp_path = format!("{path}.tmp");
++    std::fs::write(&tmp_path, format!("{token}\n")).map_err(|error| {
++        BlobError::Configuration(format!("failed to write token file {path}: {error}"))
++    })?;
++    std::fs::rename(&tmp_path, path).map_err(|error| {
++        BlobError::Configuration(format!("failed to replace token file {path}: {error}"))
++    })
++}
++
++/// Writes rotated tokens back to file-backed sources so the rotation survives
++/// a gateway restart. Inline/env sources are left untouched. Each provider
++/// decides whether a persistence failure is fatal (provider-telecom treats it
++/// as best-effort; provider-unicom propagates it).
++pub fn persist_token_pair(
++    token_source: &TokenSource,
++    refresh_token: &Option<TokenSource>,
++    pair: &TokenPair,
++) -> Result<(), BlobError> {
++    if let TokenSource::File { path } = token_source {
++        write_token_file(path, &pair.access_token)?;
++    }
++    if let (Some(TokenSource::File { path }), Some(refresh_token)) =
++        (refresh_token, &pair.refresh_token)
++    {
++        write_token_file(path, refresh_token)?;
++    }
++    Ok(())
++}
++
+ #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+ #[serde(rename_all = "snake_case")]
+ pub enum OutboundIpFamily {
+@@ -889,7 +936,33 @@ fn calculate_stub_etag(bytes: &[u8]) -> String {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::TokenSource;
++    use super::{TokenPair, TokenSource, persist_token_pair, write_token_file};
++    use std::fs;
++    use std::path::PathBuf;
++
++    /// Unique temp path that does not exist yet, removed on drop.
++    struct TempPath(PathBuf);
++
++    impl TempPath {
++        fn new(label: &str) -> Self {
++            let path = std::env::temp_dir().join(format!(
++                "ccbg-blob-core-{label}-{}-{}",
++                std::process::id(),
++                std::time::SystemTime::now()
++                    .duration_since(std::time::UNIX_EPOCH)
++                    .expect("clock after epoch")
++                    .as_nanos()
++            ));
++            TempPath(path)
++        }
++    }
++
++    impl Drop for TempPath {
++        fn drop(&mut self) {
++            let _ = fs::remove_file(&self.0);
++            let _ = fs::remove_file(format!("{}.tmp", self.0.display()));
++        }
++    }
+ 
+     #[test]
+     fn inline_token_is_trimmed() {
+@@ -901,4 +974,72 @@ mod tests {
+ 
+         assert_eq!(token, "token-value");
+     }
++
++    #[test]
++    fn write_token_file_creates_content_with_trailing_newline() {
++        let path = TempPath::new("write-new");
++        write_token_file(path.0.to_str().expect("temp path is utf-8"), "abc")
++            .expect("write should succeed");
++        assert_eq!(
++            fs::read_to_string(&path.0).expect("token file readable"),
++            "abc\n"
++        );
++    }
++
++    #[test]
++    fn write_token_file_replaces_existing_content() {
++        let path = TempPath::new("write-replace");
++        write_token_file(path.0.to_str().expect("temp path is utf-8"), "old")
++            .expect("first write should succeed");
++        write_token_file(path.0.to_str().expect("temp path is utf-8"), "new")
++            .expect("second write should succeed");
++        assert_eq!(
++            fs::read_to_string(&path.0).expect("token file readable"),
++            "new\n"
++        );
++    }
++
++    #[test]
++    fn persist_token_pair_writes_file_backed_sources() {
++        let access = TempPath::new("persist-access");
++        let refresh = TempPath::new("persist-refresh");
++        let pair = TokenPair {
++            access_token: "fresh-access".to_string(),
++            refresh_token: Some("fresh-refresh".to_string()),
++        };
++        persist_token_pair(
++            &TokenSource::File {
++                path: access.0.to_str().expect("temp path is utf-8").to_string(),
++            },
++            &Some(TokenSource::File {
++                path: refresh.0.to_str().expect("temp path is utf-8").to_string(),
++            }),
++            &pair,
++        )
++        .expect("persist should succeed");
++        assert_eq!(
++            fs::read_to_string(&access.0).expect("access file readable"),
++            "fresh-access\n"
++        );
++        assert_eq!(
++            fs::read_to_string(&refresh.0).expect("refresh file readable"),
++            "fresh-refresh\n"
++        );
++    }
++
++    #[test]
++    fn persist_token_pair_is_noop_for_static_sources() {
++        let pair = TokenPair {
++            access_token: "fresh-access".to_string(),
++            refresh_token: None,
++        };
++        persist_token_pair(
++            &TokenSource::Static {
++                bearer: "configured".to_string(),
++            },
++            &None,
++            &pair,
++        )
++        .expect("static sources are left untouched");
++    }
+ }
+diff --git a/crates/gatewayd/src/main.rs b/crates/gatewayd/src/main.rs
+index ca6d218..af14a4a 100644
+--- a/crates/gatewayd/src/main.rs
++++ b/crates/gatewayd/src/main.rs
+@@ -22222,6 +22222,10 @@ fn build_backend(
+                     resolve_token_source("CCBG_TELECOM"),
+                     &credentials.token,
+                 ),
++                refresh_token: resolve_optional_token_source(
++                    "CCBG_TELECOM_REFRESH",
++                    &credentials.refresh_token,
++                ),
+                 outbound_ip_family: env_outbound_ip_family(
+                     "CCBG_TELECOM_IP_FAMILY",
+                     OutboundIpFamily::Auto,
+@@ -22247,6 +22251,9 @@ fn build_backend(
+                 family_id: credentials
+                     .family_id
+                     .or_else(|| env_opt("CCBG_TELECOM_FAMILY_ID")),
++                refresh_client_id: env_opt("CCBG_TELECOM_REFRESH_CLIENT_ID"),
++                refresh_on_error_substrings: env_opt("CCBG_TELECOM_REFRESH_ON_ERROR_SUBSTRINGS"),
++                refresh_url: env_opt("CCBG_TELECOM_REFRESH_URL"),
+                 root_folder_id: credentials
+                     .root_folder_id
+                     .unwrap_or_else(|| env_or("CCBG_TELECOM_ROOT_FOLDER_ID", "-11")),
+diff --git a/crates/provider-telecom/Cargo.toml b/crates/provider-telecom/Cargo.toml
+index 630b370..310556e 100644
+--- a/crates/provider-telecom/Cargo.toml
++++ b/crates/provider-telecom/Cargo.toml
+@@ -24,6 +24,7 @@ serde_json = { workspace = true }
+ sha1 = { workspace = true }
+ tempfile = { workspace = true }
+ tokio = { workspace = true, features = ["fs", "io-util"] }
++tracing = { workspace = true }
+ 
+ [dev-dependencies]
+ axum = { workspace = true }
+diff --git a/crates/provider-telecom/src/lib.rs b/crates/provider-telecom/src/lib.rs
+index e4a5f05..63352df 100644
+--- a/crates/provider-telecom/src/lib.rs
++++ b/crates/provider-telecom/src/lib.rs
+@@ -6,7 +6,7 @@ use std::{
+     fs,
+     path::Path,
+     sync::{
+-        Arc,
++        Arc, Mutex,
+         atomic::{AtomicU64, Ordering},
+     },
+     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+@@ -23,7 +23,7 @@ use blob_core::{
+     BufferedObjectBodyReader, ContainerInfo, CopyObjectRequest, HealthStatus, ListObjectsRequest,
+     MoveObjectRequest, ObjectBody, ObjectInfo, ObjectPayload, OutboundIpFamily, PutObjectRequest,
+     PutObjectResult, RenameObjectRequest, ServiceHealth, SharedBodySpoolObserver, StorageCapacity,
+-    StorageScopeHealth, StorageScopeKind, StreamFirstProgressObserver, TokenSource,
++    StorageScopeHealth, StorageScopeKind, StreamFirstProgressObserver, TokenPair, TokenSource,
+ };
+ use ecb::Encryptor;
+ use futures_util::{StreamExt, stream::try_unfold};
+@@ -56,6 +56,26 @@ const DEFAULT_UPLOAD_MAX_PART_COUNT: u64 = 1_000;
+ const STREAM_READ_CHUNK_BYTES: u64 = 1024 * 1024;
+ const DEFAULT_UPLOAD_CONTROL_BASE_URL: &str = "https://upload.cloud.189.cn";
+ const TELECOM_BATCH_POLL_INTERVAL_MS: u64 = 500;
++/// Official Cloud189 web/PC appId used when no client id is configured.
++const TELECOM_REFRESH_CLIENT_ID_DEFAULT: &str = "9317140619";
++/// Cloud189 OpenAPI `refreshToken.do` endpoint used when none is configured.
++const TELECOM_REFRESH_URL_DEFAULT: &str = "https://open.e.189.cn/api/oauth2/refreshToken.do";
++/// Referer sent with the refresh request (the Cloud189 web origin). Kept as a
++/// const so the refresh request has no inline magic literals.
++const TELECOM_REFRESH_REFERER_DEFAULT: &str = "https://open.e.189.cn";
++/// Substrings that identify an expired/invalid Telecom Access Token in an
++/// upstream error message, used to decide whether a signed family request may
++/// auto-refresh. Configurable via `CCBG_TELECOM_REFRESH_ON_ERROR_SUBSTRINGS`.
++const TELECOM_REFRESH_ERROR_SUBSTRINGS_DEFAULT: &str = "HTTP 401,InvalidSessionKey,UserInvalidOpenToken,userSessionBO is null,token expired,invalid_token";
++/// Form field / value constants for the Cloud189 `refreshToken.do` request.
++const TELECOM_REFRESH_FORM_CLIENT_ID: &str = "clientId";
++const TELECOM_REFRESH_FORM_REFRESH_TOKEN: &str = "refreshToken";
++const TELECOM_REFRESH_FORM_GRANT_TYPE: &str = "grantType";
++const TELECOM_REFRESH_FORM_FORMAT: &str = "format";
++const TELECOM_REFRESH_GRANT_TYPE_VALUE: &str = "refresh_token";
++const TELECOM_REFRESH_FORMAT_VALUE: &str = "json";
++/// JSON result code that marks a successful Cloud189 OpenAPI call.
++const TELECOM_RESULT_OK: &str = "0";
+ const URI_COMPONENT_ENCODE_SET: &AsciiSet = &CONTROLS
+     .add(b' ')
+     .add(b'"')
+@@ -86,6 +106,8 @@ const URI_COMPONENT_ENCODE_SET: &AsciiSet = &CONTROLS
+ pub struct TelecomConfig {
+     pub base_url: String,
+     pub token_source: TokenSource,
++    #[serde(default)]
++    pub refresh_token: Option<TokenSource>,
+     pub outbound_ip_family: OutboundIpFamily,
+     pub browser_id: Option<String>,
+     pub cookie_header: Option<String>,
+@@ -96,6 +118,12 @@ pub struct TelecomConfig {
+     pub sign_type: String,
+     #[serde(default)]
+     pub family_id: Option<String>,
++    #[serde(default)]
++    pub refresh_client_id: Option<String>,
++    #[serde(default)]
++    pub refresh_on_error_substrings: Option<String>,
++    #[serde(default)]
++    pub refresh_url: Option<String>,
+     pub root_folder_id: String,
+     pub page_size: usize,
+     #[serde(default)]
+@@ -120,6 +148,14 @@ pub struct TelecomBlobAdapter {
+     config: TelecomConfig,
+     client: reqwest::Client,
+     native_capability_catalog: Option<NativeCapabilityCatalogMeta>,
++    /// In-memory token pair installed by a successful auto-refresh. Takes
++    /// precedence over `config.token_source` so a retry immediately after a
++    /// refresh uses the fresh access token even when the backing source is an
++    /// inline/static token that cannot be rewritten in place.
++    token_cache: Mutex<Option<TokenPair>>,
++    /// Precomputed expiry substrings; built once at construction instead of on
++    /// every error path (see `TELECOM_REFRESH_ERROR_SUBSTRINGS_DEFAULT`).
++    refresh_error_substrings: Vec<String>,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -490,10 +526,13 @@ impl TelecomBlobAdapter {
+     pub fn new(config: TelecomConfig) -> Result<Self, BlobError> {
+         let native_capability_catalog =
+             load_native_capability_catalog(config.native_capability_catalog_path.as_deref())?;
++        let refresh_error_substrings = refresh_error_substrings_for(&config);
+         Ok(Self {
+             client: build_http_client(&config)?,
+             config,
+             native_capability_catalog,
++            token_cache: Mutex::new(None),
++            refresh_error_substrings,
+         })
+     }
+ 
+@@ -706,6 +745,209 @@ impl TelecomBlobAdapter {
+             .filter(|value| !value.is_empty())
+     }
+ 
++    /// Access token that takes the in-memory refresh cache over the configured
++    /// source, so a retry immediately after an auto-refresh uses the fresh token
++    /// even when the backing source cannot be rewritten in place.
++    fn effective_access_token(&self) -> Option<String> {
++        let cache = self
++            .token_cache
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        if let Some(pair) = cache.as_ref() {
++            return Some(pair.access_token.clone());
++        }
++        self.optional_token()
++    }
++
++    /// Client id for the Cloud189 OpenAPI `refreshToken.do` call. Falls back to
++    /// the official web/PC appId `TELECOM_REFRESH_CLIENT_ID_DEFAULT` when unset.
++    fn refresh_client_id(&self) -> &str {
++        self.config
++            .refresh_client_id
++            .as_deref()
++            .filter(|value| !value.trim().is_empty())
++            .unwrap_or(TELECOM_REFRESH_CLIENT_ID_DEFAULT)
++    }
++
++    /// Endpoint for the Cloud189 OpenAPI token refresh. Falls back to the
++    /// official `open.e.189.cn` refresh endpoint when unset.
++    fn refresh_url(&self) -> &str {
++        self.config
++            .refresh_url
++            .as_deref()
++            .filter(|value| !value.trim().is_empty())
++            .unwrap_or(TELECOM_REFRESH_URL_DEFAULT)
++    }
++
++    /// True when an upstream error signals an expired Access Token and a
++    /// refresh-token source is configured, so the signed request may refresh.
++    /// The expiry substring list is precomputed once at construction.
++    fn should_auto_refresh(&self, error: &BlobError) -> bool {
++        if self.config.refresh_token.is_none() {
++            return false;
++        }
++        let BlobError::Upstream(message) = error else {
++            return false;
++        };
++        self.refresh_error_substrings
++            .iter()
++            .any(|substring| message.contains(substring.as_str()))
++    }
++
++    /// Surfaces a non-zero `res_code`/`resCode` business error only when it
++    /// looks like token expiry and a refresh-token source is configured, so the
++    /// public wrappers can auto-refresh. Other non-zero codes keep the previous
++    /// behavior and are validated by the caller's `ensure_success_code`.
++    fn refreshable_res_code_error(&self, value: &Value, action: &str) -> Option<BlobError> {
++        let code = json_lookup_code(value, &[&["res_code"], &["resCode"]])?;
++        if code == TELECOM_RESULT_OK {
++            return None;
++        }
++        let message = json_lookup_string(value, &[&["res_message"], &["resMessage"], &["message"]])
++            .unwrap_or_default();
++        let error = BlobError::Upstream(format!(
++            "{action} returned res_code={code}{}",
++            if message.is_empty() {
++                String::new()
++            } else {
++                format!(" ({message})")
++            }
++        ));
++        self.should_auto_refresh(&error).then_some(error)
++    }
++
++    /// Performs the Cloud189 OpenAPI `refreshToken.do` call, installs the
++    /// rotated pair in the in-memory cache, and persists it to any file-backed
++    /// token sources. Returns the fresh access token for the immediate retry.
++    async fn refresh_access_token(&self) -> Result<String, BlobError> {
++        // Refresh token is cache-first: a rotated refresh token must be reused
++        // on the next expiry even when the backing source is a Static/injected
++        // token that cannot be rewritten in place.
++        let cached_refresh_token = {
++            let cache = self
++                .token_cache
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
++            cache.as_ref().and_then(|pair| pair.refresh_token.clone())
++        };
++        let refresh_token = match cached_refresh_token {
++            Some(token) if !token.trim().is_empty() => token,
++            _ => {
++                let refresh_source = self.config.refresh_token.as_ref().ok_or_else(|| {
++                    BlobError::Configuration(
++                        "China Telecom Access Token refresh requires a refresh_token source (CCBG_TELECOM_REFRESH_TOKEN or CCBG_TELECOM_REFRESH_TOKEN_FILE)"
++                            .to_string(),
++                    )
++                })?;
++                refresh_source.load().map_err(|error| {
++                    BlobError::Configuration(format!(
++                        "failed to load China Telecom refresh token: {error}"
++                    ))
++                })?
++            }
++        };
++        let refresh_token = refresh_token.trim().to_string();
++        if refresh_token.is_empty() {
++            return Err(BlobError::Configuration(
++                "China Telecom refresh_token is empty; re-capture the login session in Admin Web"
++                    .to_string(),
++            ));
++        }
++
++        let form = [
++            (
++                TELECOM_REFRESH_FORM_CLIENT_ID.to_string(),
++                self.refresh_client_id().to_string(),
++            ),
++            (
++                TELECOM_REFRESH_FORM_REFRESH_TOKEN.to_string(),
++                refresh_token,
++            ),
++            (
++                TELECOM_REFRESH_FORM_GRANT_TYPE.to_string(),
++                TELECOM_REFRESH_GRANT_TYPE_VALUE.to_string(),
++            ),
++            (
++                TELECOM_REFRESH_FORM_FORMAT.to_string(),
++                TELECOM_REFRESH_FORMAT_VALUE.to_string(),
++            ),
++        ];
++        let response = self
++            .client
++            .request(Method::POST, self.refresh_url())
++            .header(USER_AGENT, self.effective_user_agent())
++            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
++            .header(REFERER, TELECOM_REFRESH_REFERER_DEFAULT)
++            .timeout(self.timeout())
++            .form(&form)
++            .send()
++            .await
++            .map_err(|error| {
++                BlobError::Upstream(format!("China Telecom refresh request failed: {error}"))
++            })?;
++
++        if !response.status().is_success() {
++            return Err(response_to_error(response, "China Telecom refreshToken.do").await);
++        }
++        let body = response.json::<Value>().await.map_err(|error| {
++            BlobError::Upstream(format!(
++                "China Telecom refreshToken.do returned invalid JSON: {error}"
++            ))
++        })?;
++
++        let Some(result) = json_lookup_code(&body, &[&["result"]]) else {
++            return Err(BlobError::Upstream(
++                "China Telecom refreshToken.do returned no result code".to_string(),
++            ));
++        };
++        if result != TELECOM_RESULT_OK {
++            let message =
++                json_lookup_string(&body, &[&["msg"], &["errorMsg"], &["errorDescription"]])
++                    .unwrap_or_default();
++            return Err(BlobError::Upstream(format!(
++                "China Telecom refreshToken.do failed: result={result}{}",
++                if message.is_empty() {
++                    String::new()
++                } else {
++                    format!(" ({message})")
++                }
++            )));
++        }
++        let access_token = json_lookup_string(&body, &[&["accessToken"]]).ok_or_else(|| {
++            BlobError::Upstream("China Telecom refreshToken.do returned no accessToken".to_string())
++        })?;
++        let new_refresh_token = json_lookup_string(&body, &[&["refreshToken"]]);
++
++        let pair = TokenPair {
++            access_token: access_token.clone(),
++            refresh_token: new_refresh_token,
++        };
++        *self
++            .token_cache
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pair.clone());
++        if let Err(persist_error) = self.persist_refreshed_tokens(&pair) {
++            // Best-effort: a read-only or injected token directory must not turn
++            // a successful refresh into a failure. The fresh pair is already in
++            // the in-memory cache and serves this process; only cross-restart
++            // durability is lost, which the operator covers by re-injecting
++            // credentials on the next deployment. Warn so the degradation is
++            // observable (provider-telecom uses `tracing`; provider-unicom keeps
++            // its propagate-on-persist behavior, a deliberate divergence).
++            tracing::warn!(
++                "China Telecom refresh persisted the token only in memory; writing rotated tokens to the configured token file failed: {persist_error}"
++            );
++        }
++        Ok(access_token)
++    }
++
++    /// Writes rotated tokens back to file-backed sources so the rotation
++    /// survives a gateway restart. Inline/env sources are left untouched.
++    /// Delegates to the shared `blob_core::persist_token_pair`.
++    fn persist_refreshed_tokens(&self, pair: &TokenPair) -> Result<(), BlobError> {
++        blob_core::persist_token_pair(&self.config.token_source, &self.config.refresh_token, pair)
++    }
++
+     fn apply_browser_profile_headers(
+         &self,
+         mut request: reqwest::RequestBuilder,
+@@ -899,6 +1141,37 @@ impl TelecomBlobAdapter {
+         query_params: &[(String, String)],
+         signed_token: Option<&str>,
+         action: &str,
++    ) -> Result<T, BlobError> {
++        match self
++            .send_get_json_once(url, referer, query_params, signed_token, action)
++            .await
++        {
++            Err(error) if signed_token.is_some() && self.should_auto_refresh(&error) => {
++                match self.refresh_access_token().await {
++                    Ok(new_token) => {
++                        self.send_get_json_once(
++                            url,
++                            referer,
++                            query_params,
++                            Some(&new_token),
++                            action,
++                        )
++                        .await
++                    }
++                    Err(refresh_error) => Err(refresh_failed_error(action, &error, &refresh_error)),
++                }
++            }
++            result => result,
++        }
++    }
++
++    async fn send_get_json_once<T: DeserializeOwned>(
++        &self,
++        url: &str,
++        referer: &str,
++        query_params: &[(String, String)],
++        signed_token: Option<&str>,
++        action: &str,
+     ) -> Result<T, BlobError> {
+         let mut query = query_params.to_vec();
+         if signed_token.is_none() {
+@@ -926,7 +1199,13 @@ impl TelecomBlobAdapter {
+             return Err(response_to_error(response, action).await);
+         }
+ 
+-        response.json::<T>().await.map_err(|error| {
++        let value = response.json::<Value>().await.map_err(|error| {
++            BlobError::Upstream(format!("{action} returned invalid JSON: {error}"))
++        })?;
++        if let Some(error) = self.refreshable_res_code_error(&value, action) {
++            return Err(error);
++        }
++        serde_json::from_value::<T>(value).map_err(|error| {
+             BlobError::Upstream(format!("{action} returned invalid JSON: {error}"))
+         })
+     }
+@@ -938,15 +1217,46 @@ impl TelecomBlobAdapter {
+         form_fields: &[(String, String)],
+         action: &str,
+     ) -> Result<Value, BlobError> {
+-        let token = self.optional_token().ok_or_else(|| {
++        let token = self.effective_access_token().ok_or_else(|| {
+             BlobError::Configuration(format!(
+                 "{action} requires China Telecom Access Token; capture the current session in Admin Web or set CCBG_TELECOM_TOKEN"
+             ))
+         })?;
++        match self
++            .send_signed_form_value_once(url, referer, form_fields, action, &token)
++            .await
++        {
++            Err(error) if self.should_auto_refresh(&error) => {
++                match self.refresh_access_token().await {
++                    Ok(new_token) => {
++                        self.send_signed_form_value_once(
++                            url,
++                            referer,
++                            form_fields,
++                            action,
++                            &new_token,
++                        )
++                        .await
++                    }
++                    Err(refresh_error) => Err(refresh_failed_error(action, &error, &refresh_error)),
++                }
++            }
++            result => result,
++        }
++    }
++
++    async fn send_signed_form_value_once(
++        &self,
++        url: &str,
++        referer: &str,
++        form_fields: &[(String, String)],
++        action: &str,
++        token: &str,
++    ) -> Result<Value, BlobError> {
+         let mut request = self
+             .request(Method::POST, url, Some(referer))?
+             .header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+-        request = self.apply_signed_headers(request, token.as_str(), form_fields);
++        request = self.apply_signed_headers(request, token, form_fields);
+ 
+         let response =
+             request.form(form_fields).send().await.map_err(|error| {
+@@ -955,9 +1265,13 @@ impl TelecomBlobAdapter {
+         if !response.status().is_success() {
+             return Err(response_to_error(response, action).await);
+         }
+-        response.json::<Value>().await.map_err(|error| {
++        let value = response.json::<Value>().await.map_err(|error| {
+             BlobError::Upstream(format!("{action} returned invalid JSON: {error}"))
+-        })
++        })?;
++        if let Some(error) = self.refreshable_res_code_error(&value, action) {
++            return Err(error);
++        }
++        Ok(value)
+     }
+ 
+     async fn list_files_page_with_signature(
+@@ -1028,7 +1342,7 @@ impl TelecomBlobAdapter {
+         page_num: usize,
+     ) -> Result<TelecomFileListAo, BlobError> {
+         let family_id = self.family_id()?;
+-        let token = self.optional_token().ok_or_else(|| {
++        let token = self.effective_access_token().ok_or_else(|| {
+             BlobError::Configuration(
+                 "China Telecom family listing requires Access Token; capture the family session in Admin Web or set CCBG_TELECOM_TOKEN"
+                     .to_string(),
+@@ -1141,7 +1455,7 @@ impl TelecomBlobAdapter {
+ 
+     async fn family_download_url_for_file(&self, file_id: &str) -> Result<String, BlobError> {
+         let family_id = self.family_id()?;
+-        let token = self.optional_token().ok_or_else(|| {
++        let token = self.effective_access_token().ok_or_else(|| {
+             BlobError::Configuration(
+                 "China Telecom family download requires Access Token; capture the family session in Admin Web or set CCBG_TELECOM_TOKEN"
+                     .to_string(),
+@@ -3506,6 +3820,27 @@ fn json_lookup_i64(value: &Value, candidates: &[&[&str]]) -> Option<i64> {
+     })
+ }
+ 
++/// Like `json_lookup_string`, but also accepts numeric JSON values so an API
++/// that encodes a code as `0`/`1` (number) or `"0"`/`"1"` (string) is handled
++/// consistently.
++fn json_lookup_code(value: &Value, candidates: &[&[&str]]) -> Option<String> {
++    candidates.iter().find_map(|path| {
++        let value = json_lookup(value, path)?;
++        match value {
++            Value::String(value) => {
++                let trimmed = value.trim();
++                if trimmed.is_empty() {
++                    None
++                } else {
++                    Some(trimmed.to_string())
++                }
++            }
++            Value::Number(value) => Some(value.to_string()),
++            _ => None,
++        }
++    })
++}
++
+ fn json_lookup_boolish(value: &Value, candidates: &[&[&str]]) -> Option<bool> {
+     candidates.iter().find_map(|path| {
+         let value = json_lookup(value, path)?;
+@@ -3624,6 +3959,30 @@ fn truncate_for_error(body: &str, max_len: usize) -> String {
+     }
+ }
+ 
++/// Precomputes the expiry substrings once at adapter construction. A blank
++/// configured value (empty string) falls back to the default, matching the
++/// blank-means-default semantics of `refresh_client_id` / `refresh_url`.
++fn refresh_error_substrings_for(config: &TelecomConfig) -> Vec<String> {
++    config
++        .refresh_on_error_substrings
++        .as_deref()
++        .filter(|value| !value.trim().is_empty())
++        .unwrap_or(TELECOM_REFRESH_ERROR_SUBSTRINGS_DEFAULT)
++        .split(',')
++        .map(|part| part.trim().to_string())
++        .filter(|part| !part.is_empty())
++        .collect()
++}
++
++/// Error reported when a signed family request failed with token expiry AND the
++/// subsequent auto-refresh also failed. Keeps the original error so operators
++/// can distinguish the expiry cause from the refresh failure.
++fn refresh_failed_error(action: &str, original: &BlobError, refresh: &BlobError) -> BlobError {
++    BlobError::Upstream(format!(
++        "{action} failed: {original}; auto-refresh also failed: {refresh}"
++    ))
++}
++
+ fn round_up_to_multiple(value: u64, quantum: u64) -> u64 {
+     if quantum <= 1 {
+         return value.max(1);
+@@ -3697,7 +4056,8 @@ mod tests {
+     use super::{
+         DEFAULT_FAMILY_ROOT_FOLDER_ID, DEFAULT_ROOT_FOLDER_ID, ListObjectsRequest,
+         TELECOM_FAMILY_CONTAINER, TELECOM_ROOT_CONTAINER, TelecomBlobAdapter, TelecomConfig,
+-        TokenSource, normalize_upload_public_key, telecom_signature, upload_public_key_base64_body,
++        TelecomContainerScope, TokenSource, normalize_upload_public_key, telecom_signature,
++        upload_public_key_base64_body,
+     };
+     use axum::{
+         Router,
+@@ -3900,6 +4260,152 @@ mod tests {
+         }
+     }
+ 
++    #[derive(Clone, Copy, PartialEq)]
++    enum RefreshScenario {
++        /// Call 0 returns `res_code InvalidSessionKey` (token expiry); the
++        /// refresh endpoint succeeds. Default happy-path refresh test.
++        InvalidSessionKeyThenRefresh,
++        /// Call 0 returns a non-expiry `res_code`; no refresh must happen.
++        NonMatchingResCode,
++        /// Call 0 returns HTTP 401; the refresh must still happen once.
++        Http401ThenRefresh,
++        /// Call 0 returns `res_code InvalidSessionKey`; the refresh endpoint
++        /// fails with `result=1`, so the call surfaces a combined error.
++        InvalidSessionKeyThenRefreshFails,
++    }
++
++    #[derive(Clone)]
++    struct RefreshTestState {
++        requests: Arc<Mutex<Vec<Value>>>,
++        family_list_calls: Arc<AtomicUsize>,
++        scenario: RefreshScenario,
++    }
++
++    struct RefreshTestServer {
++        base_url: String,
++        requests: Arc<Mutex<Vec<Value>>>,
++        _task: tokio::task::JoinHandle<()>,
++    }
++
++    impl RefreshTestServer {
++        async fn start() -> Self {
++            Self::start_with(RefreshScenario::InvalidSessionKeyThenRefresh).await
++        }
++
++        async fn start_with(scenario: RefreshScenario) -> Self {
++            let requests = Arc::new(Mutex::new(Vec::new()));
++            let state = RefreshTestState {
++                requests: requests.clone(),
++                family_list_calls: Arc::new(AtomicUsize::new(0)),
++                scenario,
++            };
++            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
++                .await
++                .expect("bind refresh telecom listener");
++            let addr = listener.local_addr().expect("refresh telecom local addr");
++            let base_url = format!("http://{addr}");
++            let app = Router::new()
++                .route(
++                    "/open/family/file/listFiles.action",
++                    get(refresh_test_family_list),
++                )
++                .route(
++                    "/api/oauth2/refreshToken.do",
++                    post(refresh_test_refresh_token),
++                )
++                .with_state(state);
++            let task = tokio::spawn(async move {
++                axum::serve(listener, app)
++                    .await
++                    .expect("refresh telecom server should stay available");
++            });
++            Self {
++                base_url,
++                requests,
++                _task: task,
++            }
++        }
++
++        fn requests(&self) -> Vec<Value> {
++            self.requests
++                .lock()
++                .expect("refresh telecom requests")
++                .clone()
++        }
++    }
++
++    async fn refresh_test_family_list(
++        State(state): State<RefreshTestState>,
++        headers: HeaderMap,
++    ) -> impl IntoResponse {
++        let call_index = state.family_list_calls.fetch_add(1, Ordering::SeqCst);
++        state
++            .requests
++            .lock()
++            .expect("record refresh family list")
++            .push(json!({
++                "kind": "family_list",
++                "call": call_index,
++                "accessToken": header_to_string(&headers, "AccessToken"),
++            }));
++        if call_index == 0 {
++            return match state.scenario {
++                RefreshScenario::Http401ThenRefresh => (
++                    axum::http::StatusCode::UNAUTHORIZED,
++                    axum::Json(json!({"res_code": "0", "res_message": "未授权"})),
++                )
++                    .into_response(),
++                RefreshScenario::NonMatchingResCode => axum::Json(json!({
++                    "res_code": "1",
++                    "res_message": "permission denied",
++                }))
++                .into_response(),
++                _ => axum::Json(json!({
++                    "res_code": "InvalidSessionKey",
++                    "res_message": "access token expired",
++                }))
++                .into_response(),
++            };
++        }
++        axum::Json(json!({
++            "res_code": 0,
++            "res_message": "成功",
++            "fileListAO": {
++                "count": 0,
++                "fileList": [],
++                "folderList": [],
++            },
++        }))
++        .into_response()
++    }
++
++    async fn refresh_test_refresh_token(
++        State(state): State<RefreshTestState>,
++        body: AxumBytes,
++    ) -> axum::Json<Value> {
++        let body_text = String::from_utf8_lossy(&body).to_string();
++        state
++            .requests
++            .lock()
++            .expect("record refresh call")
++            .push(json!({
++                "kind": "refresh",
++                "body": body_text,
++            }));
++        if state.scenario == RefreshScenario::InvalidSessionKeyThenRefreshFails {
++            return axum::Json(json!({
++                "result": 1,
++                "msg": "invalid refresh token",
++            }));
++        }
++        axum::Json(json!({
++            "result": 0,
++            "accessToken": "fresh-access-token",
++            "refreshToken": "fresh-refresh-token",
++            "expiresIn": 3600,
++        }))
++    }
++
+     impl MockUploadServer {
+         async fn start() -> Self {
+             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+@@ -5028,6 +5534,10 @@ AwIDAQAB\n\
+             body_spool_dir: None,
+             native_capability_catalog_path: None,
+             body_spool_observer: None,
++            refresh_token: None,
++            refresh_client_id: None,
++            refresh_on_error_substrings: None,
++            refresh_url: None,
+         })
+         .expect("telecom test adapter should build")
+     }
+@@ -5173,6 +5683,10 @@ AwIDAQAB\n\
+             body_spool_dir: None,
+             native_capability_catalog_path: None,
+             body_spool_observer: None,
++            refresh_token: None,
++            refresh_client_id: None,
++            refresh_on_error_substrings: None,
++            refresh_url: None,
+         })
+         .expect("telecom family test adapter should build")
+     }
+@@ -5206,6 +5720,10 @@ AwIDAQAB\n\
+             body_spool_dir: None,
+             native_capability_catalog_path: None,
+             body_spool_observer: None,
++            refresh_token: None,
++            refresh_client_id: None,
++            refresh_on_error_substrings: None,
++            refresh_url: None,
+         })
+         .expect("telecom managed-root adapter should build")
+     }
+@@ -5237,6 +5755,10 @@ AwIDAQAB\n\
+             body_spool_dir: None,
+             native_capability_catalog_path: None,
+             body_spool_observer: Some(Arc::new(MockSpoolObserver { stats: spool_stats })),
++            refresh_token: None,
++            refresh_client_id: None,
++            refresh_on_error_substrings: None,
++            refresh_url: None,
+         })
+         .expect("telecom upload adapter should build")
+     }
+@@ -5268,6 +5790,10 @@ AwIDAQAB\n\
+             body_spool_dir: None,
+             native_capability_catalog_path: None,
+             body_spool_observer: Some(Arc::new(MockSpoolObserver { stats: spool_stats })),
++            refresh_token: None,
++            refresh_client_id: None,
++            refresh_on_error_substrings: None,
++            refresh_url: None,
+         })
+         .expect("telecom family upload adapter should build")
+     }
+@@ -5804,6 +6330,188 @@ AwIDAQAB\n\
+         assert_eq!(container_names, vec![TELECOM_ROOT_CONTAINER]);
+     }
+ 
++    #[tokio::test]
++    async fn family_list_auto_refreshes_on_invalid_session_key() {
++        let server = RefreshTestServer::start().await;
++        let adapter = refresh_test_adapter(&server);
++
++        let page = adapter
++            .list_files_page_for_scope(
++                TelecomContainerScope::Family,
++                DEFAULT_FAMILY_ROOT_FOLDER_ID,
++                1,
++            )
++            .await
++            .expect("family list should succeed after auto-refresh");
++        assert_eq!(page.count, Some(0));
++
++        let requests = server.requests();
++        let kinds = requests
++            .iter()
++            .filter_map(|request| request["kind"].as_str())
++            .collect::<Vec<_>>();
++        assert_eq!(kinds, vec!["family_list", "refresh", "family_list"]);
++
++        // First family call carries the stale token, the retry carries the
++        // freshly refreshed one.
++        let first = requests
++            .iter()
++            .find(|request| request["kind"] == "family_list" && request["call"] == 0)
++            .expect("first family call recorded");
++        assert_eq!(first["accessToken"], "expired-access-token");
++        let retried = requests
++            .iter()
++            .find(|request| request["kind"] == "family_list" && request["call"] == 1)
++            .expect("retried family call recorded");
++        assert_eq!(retried["accessToken"], "fresh-access-token");
++
++        // The refresh request uses the configured refresh token and the default
++        // official clientId.
++        let refresh = requests
++            .iter()
++            .find(|request| request["kind"] == "refresh")
++            .expect("refresh call recorded");
++        let body = refresh["body"].as_str().expect("refresh body text");
++        assert!(body.contains("refreshToken=refresh-token-abc"));
++        assert!(body.contains("clientId=9317140619"));
++        assert!(body.contains("grantType=refresh_token"));
++        assert!(body.contains("format=json"));
++    }
++
++    /// Builds a family-scope adapter whose refresh endpoint and base URL point
++    /// at the given refresh test server.
++    fn refresh_test_adapter(server: &RefreshTestServer) -> TelecomBlobAdapter {
++        TelecomBlobAdapter::new(TelecomConfig {
++            base_url: server.base_url.clone(),
++            token_source: TokenSource::Static {
++                bearer: "expired-access-token".to_string(),
++            },
++            refresh_token: Some(TokenSource::Static {
++                bearer: "refresh-token-abc".to_string(),
++            }),
++            outbound_ip_family: OutboundIpFamily::Auto,
++            browser_id: Some("browser-id-123".to_string()),
++            cookie_header: Some("JSESSIONID=abc".to_string()),
++            user_agent: "carrier-cloud-blob-gateway/test".to_string(),
++            browser_profile: None,
++            request_timeout_secs: 10,
++            sign_type: "1".to_string(),
++            family_id: Some("family-123".to_string()),
++            refresh_client_id: None,
++            refresh_on_error_substrings: None,
++            refresh_url: Some(format!("{}/api/oauth2/refreshToken.do", server.base_url)),
++            root_folder_id: DEFAULT_ROOT_FOLDER_ID.to_string(),
++            page_size: 2,
++            root_prefix: None,
++            upload_part_size_bytes: 0,
++            upload_max_part_count: 0,
++            max_single_upload_bytes: None,
++            max_single_download_bytes: None,
++            body_spool_dir: None,
++            native_capability_catalog_path: None,
++            body_spool_observer: None,
++        })
++        .expect("telecom refresh adapter should build")
++    }
++
++    #[tokio::test]
++    async fn family_list_auto_refreshes_on_http_401() {
++        let server = RefreshTestServer::start_with(RefreshScenario::Http401ThenRefresh).await;
++        let adapter = refresh_test_adapter(&server);
++
++        let page = adapter
++            .list_files_page_for_scope(
++                TelecomContainerScope::Family,
++                DEFAULT_FAMILY_ROOT_FOLDER_ID,
++                1,
++            )
++            .await
++            .expect("family list should succeed after a 401-triggered refresh");
++        assert_eq!(page.count, Some(0));
++
++        let kinds = {
++            let requests = server.requests();
++            requests
++                .iter()
++                .filter_map(|request| request["kind"].as_str())
++                .map(str::to_string)
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(kinds, vec!["family_list", "refresh", "family_list"]);
++    }
++
++    #[tokio::test]
++    async fn family_list_does_not_refresh_on_non_matching_res_code() {
++        let server = RefreshTestServer::start_with(RefreshScenario::NonMatchingResCode).await;
++        let adapter = refresh_test_adapter(&server);
++
++        adapter
++            .list_files_page_for_scope(
++                TelecomContainerScope::Family,
++                DEFAULT_FAMILY_ROOT_FOLDER_ID,
++                1,
++            )
++            .await
++            .expect_err("a non-expiry res_code must not be auto-refreshed");
++
++        let kinds = {
++            let requests = server.requests();
++            requests
++                .iter()
++                .filter_map(|request| request["kind"].as_str())
++                .map(str::to_string)
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(kinds, vec!["family_list"], "no refresh may be triggered");
++    }
++
++    #[tokio::test]
++    async fn family_list_surfaces_combined_error_when_refresh_fails() {
++        let server =
++            RefreshTestServer::start_with(RefreshScenario::InvalidSessionKeyThenRefreshFails).await;
++        let adapter = refresh_test_adapter(&server);
++
++        let error = adapter
++            .list_files_page_for_scope(
++                TelecomContainerScope::Family,
++                DEFAULT_FAMILY_ROOT_FOLDER_ID,
++                1,
++            )
++            .await
++            .expect_err("a failed refresh must surface the combined error");
++        let text = format!("{error}");
++        assert!(
++            text.contains("listFiles.action failed"),
++            "original expiry action kept: {text}"
++        );
++        assert!(
++            text.contains("InvalidSessionKey"),
++            "original expiry error kept: {text}"
++        );
++        assert!(
++            text.contains("auto-refresh also failed"),
++            "refresh failure appended: {text}"
++        );
++        assert!(
++            text.contains("result=1"),
++            "refresh result code reported: {text}"
++        );
++
++        let kinds = {
++            let requests = server.requests();
++            requests
++                .iter()
++                .filter_map(|request| request["kind"].as_str())
++                .map(str::to_string)
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(
++            kinds,
++            vec!["family_list", "refresh"],
++            "no retry after a failed refresh"
++        );
++    }
++
+     #[tokio::test]
+     async fn list_objects_recurses_and_applies_prefix_limit() {
+         let server = MockServer::start(
+diff --git a/crates/provider-unicom/src/lib.rs b/crates/provider-unicom/src/lib.rs
+index 170faf6..dc899f7 100644
+--- a/crates/provider-unicom/src/lib.rs
++++ b/crates/provider-unicom/src/lib.rs
+@@ -19,7 +19,7 @@ use blob_core::{
+     CopyObjectRequest, HealthStatus, ListObjectsRequest, MoveObjectRequest, ObjectBody, ObjectInfo,
+     ObjectPayload, OutboundIpFamily, PutObjectRequest, PutObjectResult, RenameObjectRequest,
+     ServiceHealth, StorageCapacity, StorageScopeHealth, StorageScopeKind,
+-    StreamFirstProgressObserver, TokenSource,
++    StreamFirstProgressObserver, TokenPair, TokenSource,
+ };
+ use bytes::{Bytes, BytesMut};
+ use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+@@ -127,14 +127,7 @@ pub struct UnicomBlobAdapter {
+     /// precedence over `config.token_source` so a retry immediately after a
+     /// refresh uses the fresh access token even when the backing source is an
+     /// inline/static token that cannot be rewritten in place.
+-    token_cache: Mutex<Option<UnicomTokenPair>>,
+-}
+-
+-/// Access + refresh token pair produced by the api-user AppRefreshToken call.
+-#[derive(Debug, Clone)]
+-struct UnicomTokenPair {
+-    access_token: String,
+-    refresh_token: Option<String>,
++    token_cache: Mutex<Option<TokenPair>>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -901,7 +894,7 @@ impl UnicomBlobAdapter {
+     /// the in-memory cache, and persists it to any file-backed token sources.
+     /// Returns `Ok(None)` when no refresh token is configured (caller keeps the
+     /// original error).
+-    async fn refresh_access_token(&self) -> Result<Option<UnicomTokenPair>, BlobError> {
++    async fn refresh_access_token(&self) -> Result<Option<TokenPair>, BlobError> {
+         let Some(refresh_source) = self.config.refresh_token.as_ref() else {
+             return Ok(None);
+         };
+@@ -951,7 +944,7 @@ impl UnicomBlobAdapter {
+             .filter(|value| !value.is_empty())
+             .map(str::to_string);
+ 
+-        let pair = UnicomTokenPair {
++        let pair = TokenPair {
+             access_token: new_access_token,
+             refresh_token: new_refresh_token.clone(),
+         };
+@@ -965,16 +958,13 @@ impl UnicomBlobAdapter {
+ 
+     /// Writes rotated tokens back to file-backed sources so the rotation
+     /// survives a gateway restart. Inline/env sources are left untouched.
+-    fn persist_refreshed_tokens(&self, pair: &UnicomTokenPair) -> Result<(), BlobError> {
+-        if let TokenSource::File { path } = &self.config.token_source {
+-            write_token_file(path, &pair.access_token)?;
+-        }
+-        if let (Some(TokenSource::File { path }), Some(refresh_token)) =
+-            (&self.config.refresh_token, &pair.refresh_token)
+-        {
+-            write_token_file(path, refresh_token)?;
+-        }
+-        Ok(())
++    /// Delegates to the shared `blob_core::persist_token_pair`.
++    fn persist_refreshed_tokens(&self, pair: &TokenPair) -> Result<(), BlobError> {
++        blob_core::persist_token_pair(
++            &self.config.token_source,
++            &self.config.refresh_token,
++            pair,
++        )
+     }
+ 
+     async fn probe_auth(&self) -> Result<AuthProbeResult, BlobError> {
+@@ -3060,14 +3050,6 @@ fn extract_rsp_code(error: &BlobError) -> Option<String> {
+     }
+ }
+ 
+-/// Writes a token to a file-backed source, with a trailing newline so the
+-/// existing `TokenSource::load` trim semantics still apply.
+-fn write_token_file(path: &str, token: &str) -> Result<(), BlobError> {
+-    fs::write(path, format!("{token}\n")).map_err(|error| {
+-        BlobError::Configuration(format!("failed to write token file {path}: {error}"))
+-    })
+-}
+-
+ fn extract_user_identifiers(value: &Value) -> (Option<String>, Option<String>) {
+     let user_id = value
+         .get("userId")
+diff --git a/docs/ccbg-remaining-work.md b/docs/ccbg-remaining-work.md
+index fc1c0b5..0eff54c 100644
+--- a/docs/ccbg-remaining-work.md
++++ b/docs/ccbg-remaining-work.md
+@@ -136,3 +136,11 @@
+ - **gatewayd 接线**:`ProviderCredentialInput`/`ProviderCredentialRecord` 新增 `refresh_token`;`UnicomConfig` 新增 `refresh_token`/`refresh_client_id`/`refresh_client_secret`/`refresh_on_rsp_codes`;新增 `resolve_optional_token_source`(`CCBG_UNICOM_REFRESH_TOKEN[_FILE]`,未配置→None)。
+ - **验证**:`cargo check --workspace` 通过;`cargo test -p provider-unicom` 33/33、`cargo test -p admin-api` 8/8、`cargo test -p gatewayd` 479/479;新增 4 个刷新测试(api-user 解密参数格式、旋转缓存、9999 自动刷新重试、无 refresh_token 不重试、`extract_rsp_code`);clippy 无新增告警。
+ - **运维剩余**:一次性捕获有效 `access_token`+`refresh_token` 并配置 `CCBG_UNICOM_TOKEN_FILE`/`CCBG_UNICOM_REFRESH_TOKEN_FILE`(见 R5 条目),之后自动刷新可持续。
++
++### 2026-12-14(电信家庭空间 OpenAPI 刷新路径,代码侧完成)
++
++- **电信家庭空间代码侧已完成**:`provider-telecom` 实现 Cloud189 OpenAPI `refreshToken.do` 自动刷新 —— 家庭空间请求由 OpenAPI `AccessToken`(logbox OAuth,appId 绑定)签名;过期时(`InvalidSessionKey`/`UserInvalidOpenToken`/`userSessionBO is null`/`HTTP 401` 等,可配 `CCBG_TELECOM_REFRESH_ON_ERROR_SUBSTRINGS`)自动调用 `POST https://open.e.189.cn/api/oauth2/refreshToken.do`(表单 `clientId`/`refreshToken`/`grantType=refresh_token`/`format=json`,**无需 clientSecret**;默认 `clientId=9317140619`)并重试一次。`send_get_json` 与 `send_signed_form_value` 重构为「刷新重试包装器 + `_once`」,二者均在 `res_code` 非零且命中过期子串时上抛错误(经 `json_lookup_code`,兼容字符串/数字 `result`/`res_code`),其余 `res_code` 失败保留调用方 `ensure_success_code` 行为;家庭调用点改用 `effective_access_token()`(缓存优先)。`TelecomBlobAdapter` 新增 `token_cache: Mutex<Option<blob_core::TokenPair>>`(刷新后内存缓存优先于 `token_source`,兼容 `.49` 的 `TokenSource::Static`;`TokenPair` 与联通共享,单一来源),文件源时自动回写(重启不丢;写盘为原子 temp+rename)。
++- **gatewayd 接线**:`TelecomConfig` 新增 `refresh_token`/`refresh_client_id`/`refresh_on_error_substrings`/`refresh_url`;复用通用 `ProviderCredentialRecord.refresh_token` + `resolve_optional_token_source`(`CCBG_TELECOM_REFRESH_TOKEN[_FILE]`,未配置→None);新增 `CCBG_TELECOM_REFRESH_CLIENT_ID`/`CCBG_TELECOM_REFRESH_ON_ERROR_SUBSTRINGS`/`CCBG_TELECOM_REFRESH_URL`。个人空间不改(沿用 cookie/session,无自动刷新;未配置刷新时过期类 `res_code` 仍由调用方 `ensure_success_code` 报错,配置了刷新时由 `_once` 提前上抛同因错误,仅错误文本略异)。
++- **验证**:`cargo check --workspace` 通过;`cargo test -p provider-telecom` 25/25(含新增 4 个刷新测试:InvalidSessionKey 重试、HTTP 401 重试、非命中 res_code 不刷新、刷新失败组合错误)、`cargo test -p provider-unicom` 38/38(本改动仅类型级 TokenPair 上提,计数不变)、`cargo test -p blob-core` 42/42(含 `write_token_file`/`persist_token_pair` 直接单测);clippy 无新增告警;rustfmt 干净。
++- **ADR-007 高阶审核**:双模型 @max(glm-5.3 + kimi-k3)两轮。首轮双 REJECT(findings:res_code 用 `json_lookup_string` 与代码不符、refresh_token 不 cache-first、持久化失败中断刷新、两处 res_code 块复制、magic string、缺 env 文档、命名与联通不一致、投机小写 casing 等);全部修复后(共享 `blob_core::TokenPair`、`json_lookup_code`、refresh_token cache-first、best-effort 持久化+`tracing::warn!`、提取 `refreshable_res_code_error`/`refresh_failed_error`、表单/默认值/子串常量、改名 `effective_access_token`/`should_auto_refresh`、构造期预计算子串、原子写、单 casing、env 文档),第二轮 kimi-k3 仅剩 1 major(两处文档引旧标识符,已修)+minor(UTF-8 gate 工具已独立提交 `fd0700d`;persist 警告;env 文档行),glm-5.3 结论见 `docs/reviews/2026-12-14-telecom-refresh/`。电信 best-effort 持久化与联通(仍 `?` 传播)为刻意分歧:电信在只读/injected 凭据目录下仍以内存缓存自愈,持久化失败仅 `warn!` 不中断刷新。已知限制(与联通同形):无 single-flight,并发过期的两个请求可能各自调用 refreshToken.do;若为一次性轮换 refresh_token,落败请求可能表面 `auto-refresh also failed` 而缓存已持有新对,后续可加刷新互斥。
++- **运维剩余**:一次性捕获有效家庭空间 `access_token`+`refresh_token` 并配置 `CCBG_TELECOM_TOKEN_FILE`/`CCBG_TELECOM_REFRESH_TOKEN_FILE`(推荐文件源,刷新后自动回写,重启不丢),之后家庭空间可自愈过期,无需人工重捕获。
+diff --git a/docs/reliability-remediation-todo.md b/docs/reliability-remediation-todo.md
+index 8012e31..e9477b6 100644
+--- a/docs/reliability-remediation-todo.md
++++ b/docs/reliability-remediation-todo.md
+@@ -260,3 +260,13 @@ Each task appends: model/route, owned files, RED command and failing assertion,
+ - Config (all `#[serde(default)]` / env-gated): `refresh_token` source via `ProviderCredentialRecord.refresh_token` or `CCBG_UNICOM_REFRESH_TOKEN`/`CCBG_UNICOM_REFRESH_TOKEN_FILE`; `CCBG_UNICOM_REFRESH_CLIENT_ID` (default `1001000021`); `CCBG_UNICOM_REFRESH_CLIENT_SECRET` (default `XFmi9GS2hzk98jGX`); `CCBG_UNICOM_REFRESH_ON_RSP_CODES` (default `9999,1001`).
+ - Verification: `cargo check --workspace`; `cargo test -p provider-unicom` 33/33 (incl. 4 new refresh tests), `cargo test -p admin-api` 8/8, `cargo test -p gatewayd` 479/479; clippy no new warnings.
+ - Remaining (operator, outside code scope): capture a valid `access_token`+`refresh_token` once (Alist token tool or CDP login response) and configure `CCBG_UNICOM_TOKEN_FILE`/`CCBG_UNICOM_REFRESH_TOKEN_FILE` (File sources) so rotations persist across restarts; then re-run `/healthz`, `/readyz`, `ListBuckets`. Until then `.49` data plane stays degraded (`readyz=503`).
++
++### Telecom family OpenAPI auto-refresh implementation (2026-12-14, code side)
++- Scope: the China Telecom family scope is signed with an OpenAPI `AccessToken` (logbox OAuth, appId-bound). When it expires the family list/download calls surface `InvalidSessionKey`/`UserInvalidOpenToken`/`userSessionBO is null` (`res_code`) or `HTTP 401`, and the adapter now performs one Cloud189 `refreshToken.do` call and a single retry, so a valid `refresh_token` lets the family scope recover its own expiry. Personal scope is unchanged (cookie/session capture on `InvalidSessionKey`; no auto-refresh — when no refresh is configured an expiry-like `res_code` still surfaces via the caller's `ensure_success_code`, and when refresh is configured the `_once` helper raises the same-root error slightly earlier).
++- Protocol (from `open.e.189.cn` OpenAPI, authoritative): `POST /api/oauth2/refreshToken.do` (form: `clientId`, `refreshToken`, `grantType=refresh_token`, `format=json`); **no `clientSecret` needed**; response `{result: 0(success)/1(fail), accessToken, refreshToken?, expiresIn, msg}`. Default `clientId` = official web/PC appId `9317140619`; `refresh_token` ~7 days.
++- `provider-telecom`: `TelecomBlobAdapter` gains `token_cache: Mutex<Option<blob_core::TokenPair>>` (refresh result takes precedence over `token_source`, so a `TokenSource::Static` credential token on `.49` still gets the rotated token without in-place rewrite; `TokenPair` is shared with provider-unicom as a single source of truth) and persists rotated tokens to file-backed sources. `send_get_json` and `send_signed_form_value` split into refresh-retry wrappers + `_once`; both now surface token-expiry `res_code` errors (via `json_lookup_code`, which accepts string or numeric codes) so the wrapper can trigger the refresh — other `res_code` failures keep the caller's `ensure_success_code` behavior. Family call sites use `effective_access_token()` (cache-first). The rotated `refresh_token` is cache-first, persistence is best-effort (`tracing::warn!` on a read-only/injected dir, never failing a successful refresh), the res_code expiry block is a single `refreshable_res_code_error` helper, form names/defaults/substrings are module consts, expiry substrings are precomputed at construction, and token-file writes are atomic (temp + rename).
++- Config (all `#[serde(default)]` / env-gated): `refresh_token` source via `ProviderCredentialRecord.refresh_token` or `CCBG_TELECOM_REFRESH_TOKEN`/`CCBG_TELECOM_REFRESH_TOKEN_FILE`; `CCBG_TELECOM_REFRESH_CLIENT_ID` (default `9317140619`); `CCBG_TELECOM_REFRESH_ON_ERROR_SUBSTRINGS` (default `HTTP 401,InvalidSessionKey,UserInvalidOpenToken,userSessionBO is null,token expired,invalid_token`); `CCBG_TELECOM_REFRESH_URL` (default `https://open.e.189.cn/api/oauth2/refreshToken.do`, overridable for tests/proxies).
++- Verification: `cargo check --workspace`; `cargo test -p provider-telecom` 25/25 (incl. `family_list_auto_refreshes_on_invalid_session_key`, `family_list_auto_refreshes_on_http_401`, `family_list_does_not_refresh_on_non_matching_res_code`, `family_list_surfaces_combined_error_when_refresh_fails`), `cargo test -p provider-unicom` 38/38 (unchanged by this delta — the TokenPair swap is type-level), `cargo test -p blob-core` 42/42 (incl. direct `write_token_file`/`persist_token_pair` tests); clippy no new warnings; rustfmt clean.
++- ADR-007 review: two rounds of dual @max review (glm-5.3 + kimi-k3). Round 1 double-REJECT (res_code vs `json_lookup_string`, refresh_token not cache-first, persist aborting refresh, duplicated res_code blocks, magic strings, missing env docs, naming not aligned with unicom, speculative lowercase casings). Round 2 kimi-k3 leaves only the stale-identifier docs (fixed above) plus minors; glm-5.3 verdict + evidence in `docs/reviews/2026-12-14-telecom-refresh/`. Telecom's best-effort persistence is a deliberate divergence from unicom (which still propagates via `?`): telecom self-heals from the in-memory cache on a read-only/injected token dir and only warns on a persist failure.
++- Deployed to `.49` (CT 104, 2026-12-14): binary `gatewayd 0.1.12`, sha `16502ade…`, new PID `194113` (was `8249`), `NRestarts=0`, smoke PASS "deployed & alive" (data plane still degraded by the pre-existing Unicom `RSP_CODE=1001`).
++- Remaining (operator, outside code scope): capture a valid family `access_token`+`refresh_token` once (Alist token tool or CDP login response) and configure `CCBG_TELECOM_TOKEN_FILE`/`CCBG_TELECOM_REFRESH_TOKEN_FILE` (File sources) so the family scope survives its own access-token expiry without an operator re-capture.
+diff --git a/scripts/check-review-gate.py b/scripts/check-review-gate.py
+index eb1c0b8..875cd6d 100644
+--- a/scripts/check-review-gate.py
++++ b/scripts/check-review-gate.py
+@@ -76,8 +76,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ 
+ 
+ def run_git(*args: str, cwd: Path = PROJECT_ROOT) -> str:
++    # Decode as UTF-8: git emits UTF-8 bytes, and the project mandates strict
++    # UTF-8 source/docs (some diffs carry Chinese comments). Windows' locale
++    # codec (cp1252) otherwise raises UnicodeDecodeError on multi-byte text.
+     result = subprocess.run(
+-        ["git", *args], cwd=cwd, capture_output=True, text=True, check=False
++        ["git", *args], cwd=cwd, capture_output=True, text=True,
++        encoding="utf-8", check=False,
+     )
+     if result.returncode != 0:
+         raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
