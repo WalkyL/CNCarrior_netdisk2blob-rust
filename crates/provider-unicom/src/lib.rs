@@ -19,7 +19,7 @@ use blob_core::{
     CopyObjectRequest, HealthStatus, ListObjectsRequest, MoveObjectRequest, ObjectBody, ObjectInfo,
     ObjectPayload, OutboundIpFamily, PutObjectRequest, PutObjectResult, RenameObjectRequest,
     ServiceHealth, StorageCapacity, StorageScopeHealth, StorageScopeKind,
-    StreamFirstProgressObserver, TokenSource,
+    StreamFirstProgressObserver, TokenPair, TokenSource,
 };
 use bytes::{Bytes, BytesMut};
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
@@ -127,14 +127,7 @@ pub struct UnicomBlobAdapter {
     /// precedence over `config.token_source` so a retry immediately after a
     /// refresh uses the fresh access token even when the backing source is an
     /// inline/static token that cannot be rewritten in place.
-    token_cache: Mutex<Option<UnicomTokenPair>>,
-}
-
-/// Access + refresh token pair produced by the api-user AppRefreshToken call.
-#[derive(Debug, Clone)]
-struct UnicomTokenPair {
-    access_token: String,
-    refresh_token: Option<String>,
+    token_cache: Mutex<Option<TokenPair>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -901,7 +894,7 @@ impl UnicomBlobAdapter {
     /// the in-memory cache, and persists it to any file-backed token sources.
     /// Returns `Ok(None)` when no refresh token is configured (caller keeps the
     /// original error).
-    async fn refresh_access_token(&self) -> Result<Option<UnicomTokenPair>, BlobError> {
+    async fn refresh_access_token(&self) -> Result<Option<TokenPair>, BlobError> {
         let Some(refresh_source) = self.config.refresh_token.as_ref() else {
             return Ok(None);
         };
@@ -951,7 +944,7 @@ impl UnicomBlobAdapter {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
-        let pair = UnicomTokenPair {
+        let pair = TokenPair {
             access_token: new_access_token,
             refresh_token: new_refresh_token.clone(),
         };
@@ -965,16 +958,13 @@ impl UnicomBlobAdapter {
 
     /// Writes rotated tokens back to file-backed sources so the rotation
     /// survives a gateway restart. Inline/env sources are left untouched.
-    fn persist_refreshed_tokens(&self, pair: &UnicomTokenPair) -> Result<(), BlobError> {
-        if let TokenSource::File { path } = &self.config.token_source {
-            write_token_file(path, &pair.access_token)?;
-        }
-        if let (Some(TokenSource::File { path }), Some(refresh_token)) =
-            (&self.config.refresh_token, &pair.refresh_token)
-        {
-            write_token_file(path, refresh_token)?;
-        }
-        Ok(())
+    /// Delegates to the shared `blob_core::persist_token_pair`.
+    fn persist_refreshed_tokens(&self, pair: &TokenPair) -> Result<(), BlobError> {
+        blob_core::persist_token_pair(
+            &self.config.token_source,
+            &self.config.refresh_token,
+            pair,
+        )
     }
 
     async fn probe_auth(&self) -> Result<AuthProbeResult, BlobError> {
@@ -3058,14 +3048,6 @@ fn extract_rsp_code(error: &BlobError) -> Option<String> {
     } else {
         Some(code)
     }
-}
-
-/// Writes a token to a file-backed source, with a trailing newline so the
-/// existing `TokenSource::load` trim semantics still apply.
-fn write_token_file(path: &str, token: &str) -> Result<(), BlobError> {
-    fs::write(path, format!("{token}\n")).map_err(|error| {
-        BlobError::Configuration(format!("failed to write token file {path}: {error}"))
-    })
 }
 
 fn extract_user_identifiers(value: &Value) -> (Option<String>, Option<String>) {

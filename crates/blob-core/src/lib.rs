@@ -497,6 +497,53 @@ pub enum TokenSource {
     Static { bearer: String },
 }
 
+/// Provider-agnostic OAuth access/refresh token pair, shared across carrier
+/// providers that implement automatic token refresh (provider-unicom,
+/// provider-telecom). `refresh_token` is `None` when the provider protocol
+/// does not rotate it (or it was not captured).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenPair {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+}
+
+/// Atomically writes a token value (with a trailing newline) to a file-backed
+/// token source path. The temp-file + rename keeps a process crash mid-write
+/// from leaving a truncated credential file that the gateway reads on restart.
+/// This is process-crash atomic, not power-loss atomic: a power loss between
+/// the rename and the data reaching stable storage may still leave an empty or
+/// partial file, which `TokenSource::load` treats as an absent token and the
+/// gateway re-recovers on the next refresh.
+pub fn write_token_file(path: &str, token: &str) -> Result<(), BlobError> {
+    let tmp_path = format!("{path}.tmp");
+    std::fs::write(&tmp_path, format!("{token}\n")).map_err(|error| {
+        BlobError::Configuration(format!("failed to write token file {path}: {error}"))
+    })?;
+    std::fs::rename(&tmp_path, path).map_err(|error| {
+        BlobError::Configuration(format!("failed to replace token file {path}: {error}"))
+    })
+}
+
+/// Writes rotated tokens back to file-backed sources so the rotation survives
+/// a gateway restart. Inline/env sources are left untouched. Each provider
+/// decides whether a persistence failure is fatal (provider-telecom treats it
+/// as best-effort; provider-unicom propagates it).
+pub fn persist_token_pair(
+    token_source: &TokenSource,
+    refresh_token: &Option<TokenSource>,
+    pair: &TokenPair,
+) -> Result<(), BlobError> {
+    if let TokenSource::File { path } = token_source {
+        write_token_file(path, &pair.access_token)?;
+    }
+    if let (Some(TokenSource::File { path }), Some(refresh_token)) =
+        (refresh_token, &pair.refresh_token)
+    {
+        write_token_file(path, refresh_token)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboundIpFamily {
@@ -889,7 +936,33 @@ fn calculate_stub_etag(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::TokenSource;
+    use super::{TokenPair, TokenSource, persist_token_pair, write_token_file};
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// Unique temp path that does not exist yet, removed on drop.
+    struct TempPath(PathBuf);
+
+    impl TempPath {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ccbg-blob-core-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+            ));
+            TempPath(path)
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(format!("{}.tmp", self.0.display()));
+        }
+    }
 
     #[test]
     fn inline_token_is_trimmed() {
@@ -900,5 +973,73 @@ mod tests {
         .expect("inline token should load");
 
         assert_eq!(token, "token-value");
+    }
+
+    #[test]
+    fn write_token_file_creates_content_with_trailing_newline() {
+        let path = TempPath::new("write-new");
+        write_token_file(path.0.to_str().expect("temp path is utf-8"), "abc")
+            .expect("write should succeed");
+        assert_eq!(
+            fs::read_to_string(&path.0).expect("token file readable"),
+            "abc\n"
+        );
+    }
+
+    #[test]
+    fn write_token_file_replaces_existing_content() {
+        let path = TempPath::new("write-replace");
+        write_token_file(path.0.to_str().expect("temp path is utf-8"), "old")
+            .expect("first write should succeed");
+        write_token_file(path.0.to_str().expect("temp path is utf-8"), "new")
+            .expect("second write should succeed");
+        assert_eq!(
+            fs::read_to_string(&path.0).expect("token file readable"),
+            "new\n"
+        );
+    }
+
+    #[test]
+    fn persist_token_pair_writes_file_backed_sources() {
+        let access = TempPath::new("persist-access");
+        let refresh = TempPath::new("persist-refresh");
+        let pair = TokenPair {
+            access_token: "fresh-access".to_string(),
+            refresh_token: Some("fresh-refresh".to_string()),
+        };
+        persist_token_pair(
+            &TokenSource::File {
+                path: access.0.to_str().expect("temp path is utf-8").to_string(),
+            },
+            &Some(TokenSource::File {
+                path: refresh.0.to_str().expect("temp path is utf-8").to_string(),
+            }),
+            &pair,
+        )
+        .expect("persist should succeed");
+        assert_eq!(
+            fs::read_to_string(&access.0).expect("access file readable"),
+            "fresh-access\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&refresh.0).expect("refresh file readable"),
+            "fresh-refresh\n"
+        );
+    }
+
+    #[test]
+    fn persist_token_pair_is_noop_for_static_sources() {
+        let pair = TokenPair {
+            access_token: "fresh-access".to_string(),
+            refresh_token: None,
+        };
+        persist_token_pair(
+            &TokenSource::Static {
+                bearer: "configured".to_string(),
+            },
+            &None,
+            &pair,
+        )
+        .expect("static sources are left untouched");
     }
 }

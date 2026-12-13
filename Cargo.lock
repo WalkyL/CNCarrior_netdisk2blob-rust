@@ -1426,6 +1426,7 @@ dependencies = [
  "sha1",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
