@@ -189,6 +189,11 @@ cd ccbg-lxc-package
 ./scripts/install.sh --enable-smb-sidecar
 ```
 
+> 本机 (Windows) `~/.ssh/config` 已含 `ccbg01 192.168.1.49` 段
+> (`IdentityFile ~/.ssh/pma-root-192-168-1-49-20260730`,
+> `IdentitiesOnly yes`),因此可直接 `ssh root@192.168.1.49` 进入容器部署,
+> 无需先登录 PVE 宿主用 `pct exec`/`pct push`(PVE 路径仍可用)。
+
 ## 回滚
 
 安装脚本会在升级前保存旧二进制。回滚最近一次备份:
