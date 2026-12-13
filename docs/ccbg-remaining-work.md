@@ -51,7 +51,11 @@
 
 ### R5. 部署机 ccbg01 联通凭据刷新(运维)
 - **现状**:`192.168.1.49`(ccbg01)联通凭据过期(`RSP_CODE=1001 无效登录信息`),`readyz=503`、`ListBuckets=500`;非部署回归,需操作者刷新凭据后才可接受 `readyz=200`/`ListBuckets=200`。
-- **应做**:操作者刷新 Unicom 凭据后复跑 `/healthz`、`/readyz`、`ListBuckets`。
+- **代码侧已就绪**(本次):`provider-unicom` 已实现 wopan `AppRefreshToken` 自动刷新路径(api-user 通道,SDK 默认 `clientId=1001000021`/`clientSecret=XFmi9GS2hzk98jGX`),`RSP_CODE` 命中 `9999`/`1001` 时自动刷新并重试一次;`gatewayd` 已接线 `refresh_token`(凭据记录 `refresh_token` + `CCBG_UNICOM_REFRESH_TOKEN[_FILE]`)、`CCBG_UNICOM_REFRESH_CLIENT_ID/SECRET/ON_RSP_CODES`。
+- **应做(运维)**:一次性捕获有效的 `access_token` + `refresh_token`(Alist token 工具或 CDP 登录响应),并改用文件源持久化:
+  - `CCBG_UNICOM_TOKEN_FILE=/path/access.txt`、`CCBG_UNICOM_REFRESH_TOKEN_FILE=/path/refresh.txt`(推荐:刷新后自动回写,重启不丢);
+  - 或经 `ProviderCredentialRecord.refresh_token` 存凭据记录(内存缓存,重启后需重新捕获)。
+  - 之后复跑 `/healthz`、`/readyz`、`ListBuckets`。
 - **落点**:运维(仓库外),记录于 `docs/reliability-remediation-todo.md`。
 
 ---
@@ -125,3 +129,10 @@
 - **验证**:`networking.service` `active`、0 个 failed 单元、eth0 静态 `.49`、默认路由 `via 192.168.1.1`、ping 网关 0% 丢包;从本机 TCP `61081`/`61080` 可达,`http://192.168.1.49:61081/login` → HTTP 200 "CCBG Admin Login"。
 - **说明**:无代码/二进制变更(仍 `gatewayd 0.1.12`,`e9663be…`);不再依赖 DHCP(重启后仍以静态 `.49` 拉起);路由器已为该 MAC 保留 `.49`,静态无冲突。已记录于 `docs/reliability-remediation-todo.md`(提交 `0e0d4c5`)。
 - **未涉及**:R5 联通凭据过期(`RSP_CODE=1001` → `readyz=503`)仍为唯一数据面缺口,需运维刷新凭据。
+
+### 2026-12-14(联通 wopan 刷新路径,代码侧完成)
+
+- **R5 代码侧已完成**:`provider-unicom` 实现 wopan `AppRefreshToken` 自动刷新 —— `dispatch_json` 重构为「包装器 + `dispatch_json_once` + 共享 `post_dispatcher_payload`」;`RSP_CODE` 命中 `9999`/`1001`(可配 `CCBG_UNICOM_REFRESH_ON_RSP_CODES`)时经 api-user 通道(`/api-user/dispatcher`,SDK 默认 `clientId=1001000021`/`clientSecret=XFmi9GS2hzk98jGX`)自动刷新并重试一次;`UnicomBlobAdapter` 新增 `token_cache: Mutex<Option<UnicomTokenPair>>`(刷新后内存缓存优先于 `token_source`,兼容 `.49` 的 `TokenSource::Static`),文件源时自动回写(重启不丢)。
+- **gatewayd 接线**:`ProviderCredentialInput`/`ProviderCredentialRecord` 新增 `refresh_token`;`UnicomConfig` 新增 `refresh_token`/`refresh_client_id`/`refresh_client_secret`/`refresh_on_rsp_codes`;新增 `resolve_optional_token_source`(`CCBG_UNICOM_REFRESH_TOKEN[_FILE]`,未配置→None)。
+- **验证**:`cargo check --workspace` 通过;`cargo test -p provider-unicom` 33/33、`cargo test -p admin-api` 8/8、`cargo test -p gatewayd` 479/479;新增 4 个刷新测试(api-user 解密参数格式、旋转缓存、9999 自动刷新重试、无 refresh_token 不重试、`extract_rsp_code`);clippy 无新增告警。
+- **运维剩余**:一次性捕获有效 `access_token`+`refresh_token` 并配置 `CCBG_UNICOM_TOKEN_FILE`/`CCBG_UNICOM_REFRESH_TOKEN_FILE`(见 R5 条目),之后自动刷新可持续。

@@ -5392,6 +5392,8 @@ struct ProviderCredentialRecord {
     #[serde(default)]
     token: Option<String>,
     #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
     browser_id: Option<String>,
     #[serde(default)]
     cookie_header: Option<String>,
@@ -6334,6 +6336,7 @@ impl From<ProviderCredentialInput> for ProviderCredentialRecord {
     fn from(value: ProviderCredentialInput) -> Self {
         Self {
             token: value.token,
+            refresh_token: value.refresh_token,
             browser_id: value.browser_id,
             cookie_header: value.cookie_header,
             family_id: value.family_id,
@@ -22154,6 +22157,13 @@ fn build_backend(
                 dispatcher_client_id,
                 dispatcher_channel: env_or("CCBG_UNICOM_DISPATCHER_CHANNEL", "wohome"),
                 dispatcher_secret: env_or("CCBG_UNICOM_DISPATCHER_SECRET", "Py1J67PAQoCb8Iel"),
+                refresh_token: resolve_optional_token_source(
+                    "CCBG_UNICOM_REFRESH",
+                    &credentials.refresh_token,
+                ),
+                refresh_client_id: env_opt("CCBG_UNICOM_REFRESH_CLIENT_ID"),
+                refresh_client_secret: env_opt("CCBG_UNICOM_REFRESH_CLIENT_SECRET"),
+                refresh_on_rsp_codes: env_opt("CCBG_UNICOM_REFRESH_ON_RSP_CODES"),
                 health_probe_operation: env_or("CCBG_UNICOM_AUTH_PROBE_OPERATION", "QueryAllFiles"),
                 health_probe_style: env_or("CCBG_UNICOM_AUTH_PROBE_STYLE", "wohome-secret"),
                 health_probe_body_json: env_or(
@@ -29211,6 +29221,31 @@ fn resolve_token_source(prefix: &str) -> TokenSource {
     TokenSource::EnvVar { key: token_key }
 }
 
+/// Like `resolve_token_source` but returns `None` when neither an inline
+/// override token nor `{prefix}_TOKEN_FILE` / `{prefix}_TOKEN` is configured.
+fn resolve_optional_token_source(prefix: &str, override_token: &Option<String>) -> Option<TokenSource> {
+    if let Some(token) = override_token {
+        return Some(TokenSource::Static { bearer: token.clone() });
+    }
+
+    let file_key = format!("{prefix}_TOKEN_FILE");
+    let token_key = format!("{prefix}_TOKEN");
+
+    if let Ok(path) = env::var(&file_key) {
+        if !path.trim().is_empty() {
+            return Some(TokenSource::File { path });
+        }
+    }
+
+    if let Ok(token) = env::var(&token_key) {
+        if !token.trim().is_empty() {
+            return Some(TokenSource::Static { bearer: token });
+        }
+    }
+
+    None
+}
+
 fn load_control_plane_state(
     path: &str,
     credentials_dir: &str,
@@ -32693,6 +32728,7 @@ fn merge_provider_credential_input_with_existing(
     };
     ProviderCredentialRecord {
         token: keep_existing(input.token, existing.token),
+        refresh_token: keep_existing(input.refresh_token, existing.refresh_token),
         browser_id: keep_existing(input.browser_id, existing.browser_id),
         cookie_header: keep_existing(input.cookie_header, existing.cookie_header),
         family_id: input.family_id,

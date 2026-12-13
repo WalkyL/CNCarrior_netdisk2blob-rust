@@ -582,6 +582,8 @@ pub struct ProviderCredentialInput {
     #[serde(default)]
     pub token: Option<String>,
     #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
     pub browser_id: Option<String>,
     #[serde(default)]
     pub cookie_header: Option<String>,

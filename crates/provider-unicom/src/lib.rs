@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -85,6 +85,24 @@ pub struct UnicomConfig {
     pub dispatcher_client_id: String,
     pub dispatcher_channel: String,
     pub dispatcher_secret: String,
+    /// Optional refresh-token source for the api-user AppRefreshToken flow.
+    /// When set, a data-plane dispatch that fails with a refreshable RSP_CODE
+    /// (see `refresh_on_rsp_codes`) triggers one auto-refresh and a single retry.
+    #[serde(default)]
+    pub refresh_token: Option<TokenSource>,
+    /// Client id used for the AppRefreshToken api-user call. Defaults to the
+    /// wopan SDK default `1001000021` when unset.
+    #[serde(default)]
+    pub refresh_client_id: Option<String>,
+    /// Client secret used to encrypt the AppRefreshToken param and decrypt the
+    /// response (api-user AES key). Defaults to the wopan SDK default
+    /// `XFmi9GS2hzk98jGX` when unset.
+    #[serde(default)]
+    pub refresh_client_secret: Option<String>,
+    /// Comma-separated RSP_CODE values that trigger an auto-refresh before a
+    /// single retry. Defaults to `9999,1001`.
+    #[serde(default)]
+    pub refresh_on_rsp_codes: Option<String>,
     pub health_probe_operation: String,
     pub health_probe_style: String,
     pub health_probe_body_json: String,
@@ -105,6 +123,18 @@ pub struct UnicomBlobAdapter {
     config: UnicomConfig,
     client: reqwest::Client,
     native_capabilities: BTreeMap<String, UnicomNativeCapabilitySpec>,
+    /// In-memory token pair installed by a successful auto-refresh. Takes
+    /// precedence over `config.token_source` so a retry immediately after a
+    /// refresh uses the fresh access token even when the backing source is an
+    /// inline/static token that cannot be rewritten in place.
+    token_cache: Mutex<Option<UnicomTokenPair>>,
+}
+
+/// Access + refresh token pair produced by the api-user AppRefreshToken call.
+#[derive(Debug, Clone)]
+struct UnicomTokenPair {
+    access_token: String,
+    refresh_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,6 +346,7 @@ impl UnicomBlobAdapter {
             client: build_http_client(&config)?,
             config,
             native_capabilities,
+            token_cache: Mutex::new(None),
         })
     }
 
@@ -655,38 +686,90 @@ impl UnicomBlobAdapter {
         operation: &str,
         dispatcher_body: Value,
     ) -> Result<DispatcherCallResult, BlobError> {
-        let token = self.config.token_source.load()?;
+        let style = self.dispatcher_style()?;
+        match self
+            .dispatch_json_once(style, operation, dispatcher_body.clone())
+            .await
+        {
+            Err(error) if self.should_auto_refresh(&error) => {
+                match self.refresh_access_token().await {
+                    Ok(Some(_)) => {
+                        self.dispatch_json_once(style, operation, dispatcher_body).await
+                    }
+                    Ok(None) => Err(error),
+                    Err(refresh_error) => Err(BlobError::Upstream(format!(
+                        "{operation} returned a refreshable error; auto-refresh also failed: {refresh_error}"
+                    ))),
+                }
+            }
+            result => result,
+        }
+    }
+
+    async fn dispatch_json_once(
+        &self,
+        style: AuthProbeStyle,
+        operation: &str,
+        dispatcher_body: Value,
+    ) -> Result<DispatcherCallResult, BlobError> {
+        let token = self.effective_access_token()?;
+        let dispatcher_channel = self.dispatcher_channel(style);
+        self.post_dispatcher_payload(
+            style,
+            dispatcher_channel.as_str(),
+            self.config.dispatcher_client_id.trim(),
+            self.config.dispatcher_secret.as_str(),
+            operation,
+            dispatcher_body,
+            token.as_str(),
+        )
+        .await
+    }
+
+    /// Shared dispatcher POST pipeline: build+sign the payload, send it with the
+    /// style-appropriate headers, decode the envelope, and decrypt DATA. Used by
+    /// both the data plane and the api-user token refresh, which supply their
+    /// own channel/client_id/secret (the refresh must use the SDK credentials).
+    #[allow(clippy::too_many_arguments)] // private helper; each arg is independently meaningful
+    async fn post_dispatcher_payload(
+        &self,
+        style: AuthProbeStyle,
+        dispatcher_channel: &str,
+        dispatcher_client_id: &str,
+        dispatcher_secret: &str,
+        operation: &str,
+        dispatcher_body: Value,
+        token: &str,
+    ) -> Result<DispatcherCallResult, BlobError> {
         if operation.is_empty() {
             return Err(BlobError::Configuration(
                 "dispatcher operation is empty".to_string(),
             ));
         }
 
-        let style = self.dispatcher_style()?;
-        let dispatcher_channel = self.dispatcher_channel(style);
         let dispatcher_url = self.dispatcher_url(style);
 
         let payload = match style {
             AuthProbeStyle::ApiUserSecret => build_api_user_dispatcher_payload(
                 operation,
-                dispatcher_channel.as_str(),
-                self.config.dispatcher_client_id.trim(),
-                self.config.dispatcher_secret.as_str(),
+                dispatcher_channel,
+                dispatcher_client_id,
+                dispatcher_secret,
                 dispatcher_body,
             )?,
             AuthProbeStyle::WohomeKey => build_wohome_dispatcher_payload(
                 operation,
-                dispatcher_channel.as_str(),
-                self.config.dispatcher_client_id.trim(),
-                token.as_str(),
+                dispatcher_channel,
+                dispatcher_client_id,
+                token,
                 dispatcher_body,
                 "key",
             )?,
             AuthProbeStyle::WohomeSecret => build_wohome_dispatcher_payload(
                 operation,
-                dispatcher_channel.as_str(),
-                self.config.dispatcher_client_id.trim(),
-                token.as_str(),
+                dispatcher_channel,
+                dispatcher_client_id,
+                token,
                 dispatcher_body,
                 "secret",
             )?,
@@ -696,9 +779,9 @@ impl UnicomBlobAdapter {
             .request(Method::POST, dispatcher_url.as_str())?
             .header(CONTENT_TYPE, "application/json");
         let request = match style {
-            AuthProbeStyle::ApiUserSecret => self.request_with_api_user_headers(request, &token),
+            AuthProbeStyle::ApiUserSecret => self.request_with_api_user_headers(request, token),
             AuthProbeStyle::WohomeKey | AuthProbeStyle::WohomeSecret => {
-                self.request_with_wohome_headers(request, &token)
+                self.request_with_wohome_headers(request, token)
             }
         };
 
@@ -746,18 +829,152 @@ impl UnicomBlobAdapter {
             )));
         }
 
-        let data = decode_dispatcher_data(
-            style,
-            rsp.data,
-            token.as_str(),
-            self.config.dispatcher_secret.as_str(),
-        )?;
+        let data = decode_dispatcher_data(style, rsp.data, token, dispatcher_secret)?;
 
         Ok(DispatcherCallResult {
             code,
             description: rsp.description,
             data,
         })
+    }
+
+    /// Access token that takes the in-memory refresh cache over the configured
+    /// source, so a retry immediately after an auto-refresh uses the fresh token
+    /// even when the backing source cannot be rewritten in place.
+    fn effective_access_token(&self) -> Result<String, BlobError> {
+        let cache = self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pair) = cache.as_ref() {
+            return Ok(pair.access_token.clone());
+        }
+        self.config.token_source.load()
+    }
+
+    /// Client id for the AppRefreshToken api-user call. Falls back to the wopan
+    /// SDK default `1001000021` when unset.
+    fn refresh_client_id(&self) -> &str {
+        self.config
+            .refresh_client_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("1001000021")
+    }
+
+    /// Client secret used as the api-user AES key and the `clientSecret` inside
+    /// the encrypted AppRefreshToken param. Falls back to the wopan SDK default
+    /// `XFmi9GS2hzk98jGX` when unset.
+    fn refresh_client_secret(&self) -> &str {
+        self.config
+            .refresh_client_secret
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("XFmi9GS2hzk98jGX")
+    }
+
+    /// RSP_CODE values that trigger one auto-refresh before a single retry.
+    fn refreshable_codes(&self) -> Vec<String> {
+        self.config
+            .refresh_on_rsp_codes
+            .as_deref()
+            .unwrap_or("9999,1001")
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect()
+    }
+
+    /// True when a dispatch failure carries a refreshable RSP_CODE and a
+    /// refresh-token source is configured, so `dispatch_json` may refresh+retry.
+    fn should_auto_refresh(&self, error: &BlobError) -> bool {
+        if self.config.refresh_token.is_none() {
+            return false;
+        }
+        let Some(code) = extract_rsp_code(error) else {
+            return false;
+        };
+        self.refreshable_codes().iter().any(|candidate| candidate == &code)
+    }
+
+    /// Performs the api-user AppRefreshToken call, installs the rotated pair in
+    /// the in-memory cache, and persists it to any file-backed token sources.
+    /// Returns `Ok(None)` when no refresh token is configured (caller keeps the
+    /// original error).
+    async fn refresh_access_token(&self) -> Result<Option<UnicomTokenPair>, BlobError> {
+        let Some(refresh_source) = self.config.refresh_token.as_ref() else {
+            return Ok(None);
+        };
+        let refresh_token = refresh_source.load()?;
+        if refresh_token.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let style = AuthProbeStyle::ApiUserSecret;
+        let client_id = self.refresh_client_id();
+        let client_secret = self.refresh_client_secret();
+        let channel = style.default_channel();
+        let access_token = self.effective_access_token()?;
+        let body = json!({
+            "refreshToken": refresh_token,
+            "clientSecret": client_secret,
+        });
+
+        let result = self
+            .post_dispatcher_payload(
+                style,
+                channel,
+                client_id,
+                client_secret,
+                "AppRefreshToken",
+                body,
+                access_token.as_str(),
+            )
+            .await?;
+
+        let data = result.data.ok_or_else(|| {
+            BlobError::Upstream("AppRefreshToken returned no DATA payload".to_string())
+        })?;
+        let new_access_token = data
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                BlobError::Upstream("AppRefreshToken returned no access_token".to_string())
+            })?
+            .to_string();
+        let new_refresh_token = data
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+
+        let pair = UnicomTokenPair {
+            access_token: new_access_token,
+            refresh_token: new_refresh_token.clone(),
+        };
+        *self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pair.clone());
+        self.persist_refreshed_tokens(&pair)?;
+        Ok(Some(pair))
+    }
+
+    /// Writes rotated tokens back to file-backed sources so the rotation
+    /// survives a gateway restart. Inline/env sources are left untouched.
+    fn persist_refreshed_tokens(&self, pair: &UnicomTokenPair) -> Result<(), BlobError> {
+        if let TokenSource::File { path } = &self.config.token_source {
+            write_token_file(path, &pair.access_token)?;
+        }
+        if let (Some(TokenSource::File { path }), Some(refresh_token)) =
+            (&self.config.refresh_token, &pair.refresh_token)
+        {
+            write_token_file(path, refresh_token)?;
+        }
+        Ok(())
     }
 
     async fn probe_auth(&self) -> Result<AuthProbeResult, BlobError> {
@@ -2826,6 +3043,31 @@ fn decode_dispatcher_data(
     }
 }
 
+/// Extracts the `RSP_CODE` value from a dispatcher `BlobError::Upstream`
+/// message such as `QueryAllFiles returned RSP_CODE=9999 (...)`.
+fn extract_rsp_code(error: &BlobError) -> Option<String> {
+    let BlobError::Upstream(message) = error else {
+        return None;
+    };
+    let marker = "RSP_CODE=";
+    let index = message.find(marker)?;
+    let rest = &message[index + marker.len()..];
+    let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if code.is_empty() {
+        None
+    } else {
+        Some(code)
+    }
+}
+
+/// Writes a token to a file-backed source, with a trailing newline so the
+/// existing `TokenSource::load` trim semantics still apply.
+fn write_token_file(path: &str, token: &str) -> Result<(), BlobError> {
+    fs::write(path, format!("{token}\n")).map_err(|error| {
+        BlobError::Configuration(format!("failed to write token file {path}: {error}"))
+    })
+}
+
 fn extract_user_identifiers(value: &Value) -> (Option<String>, Option<String>) {
     let user_id = value
         .get("userId")
@@ -3133,7 +3375,7 @@ mod tests {
         routing::{get, post},
     };
     use blob_core::{
-        BlobBackend, CompletionDimensionStatus, CopyObjectRequest, HealthStatus,
+        BlobBackend, BlobError, CompletionDimensionStatus, CopyObjectRequest, HealthStatus,
         ListObjectsRequest, MoveObjectRequest, ObjectBody, OutboundIpFamily,
         ProviderCompletionAssertions, ProviderCompletionExpectation, ProviderCompletionObserved,
         PutObjectRequest, RenameObjectRequest, StorageScopeKind, TokenSource,
@@ -3153,6 +3395,7 @@ mod tests {
         QUERY_FAMILY_GROUPS_OPERATION, UNICOM_FAMILY_CONTAINER, UNICOM_ROOT_CONTAINER,
         UnicomBlobAdapter, UnicomConfig, aes_cbc_decrypt_base64, aes_cbc_encrypt_base64,
         build_api_user_dispatcher_payload, build_wohome_dispatcher_payload, dispatcher_sign,
+        extract_rsp_code,
     };
     use serde_json::{Value, json};
 
@@ -3900,6 +4143,10 @@ mod tests {
             dispatcher_client_id: "1001000021".to_string(),
             dispatcher_channel: "wohome".to_string(),
             dispatcher_secret: "Py1J67PAQoCb8Iel".to_string(),
+            refresh_token: None,
+            refresh_client_id: None,
+            refresh_client_secret: None,
+            refresh_on_rsp_codes: None,
             health_probe_operation: QUERY_ALL_FILES_OPERATION.to_string(),
             health_probe_style: "wohome-secret".to_string(),
             health_probe_body_json:
@@ -5294,5 +5541,167 @@ mod tests {
         assert_eq!(rename_request["type"], 1);
         assert_eq!(rename_request["id"], "family-file");
         assert_eq!(rename_request["name"], "moved-family-note.txt");
+    }
+
+    // ---- wopan access-token refresh (api-user AppRefreshToken) tests ----
+
+    #[derive(Clone)]
+    struct RefreshMockState {
+        refresh_params: Arc<Mutex<Vec<Value>>>,
+        wohome_calls: Arc<Mutex<u32>>,
+    }
+
+    async fn refresh_mock_dispatcher(
+        State(state): State<RefreshMockState>,
+        Json(payload): Json<Value>,
+    ) -> impl IntoResponse {
+        let channel = payload["header"]["channel"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if channel == "api-user" {
+            let param = payload["body"]["param"].as_str().unwrap_or_default();
+            let decrypted = aes_cbc_decrypt_base64(param, "XFmi9GS2hzk98jGX")
+                .expect("refresh param should decrypt with the SDK secret");
+            let request: Value =
+                serde_json::from_str(&decrypted).expect("refresh param should be valid JSON");
+            state.refresh_params.lock().unwrap().push(request);
+            return Json(json!({
+                "STATUS": "ok",
+                "LOGID": "refresh-test",
+                "RSP": {
+                    "RSP_CODE": "0000",
+                    "RSP_DESC": "success",
+                    "DATA": {
+                        "access_token": "fresh-access-token",
+                        "token_type": "Bearer",
+                        "refresh_token": "fresh-refresh-token",
+                        "expires_in": 604800,
+                        "scope": "all",
+                    },
+                },
+            }))
+            .into_response();
+        }
+
+        let mut calls = state.wohome_calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            Json(json!({
+                "STATUS": "fail",
+                "RSP": { "RSP_CODE": "9999", "RSP_DESC": "token expired" },
+            }))
+            .into_response()
+        } else {
+            Json(json!({
+                "STATUS": "ok",
+                "RSP": {
+                    "RSP_CODE": "0000",
+                    "RSP_DESC": "success",
+                    "DATA": { "files": [] },
+                },
+            }))
+            .into_response()
+        }
+    }
+
+    async fn start_refresh_mock() -> (String, RefreshMockState) {
+        let state = RefreshMockState {
+            refresh_params: Arc::new(Mutex::new(Vec::new())),
+            wohome_calls: Arc::new(Mutex::new(0)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind refresh mock listener");
+        let addr = listener.local_addr().expect("refresh mock local addr");
+        let base_url = format!("http://{addr}");
+        let app = Router::new()
+            .route("/api-user/dispatcher", post(refresh_mock_dispatcher))
+            .route("/wohome/dispatcher", post(refresh_mock_dispatcher))
+            .with_state(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("refresh mock should stay available");
+        });
+        (base_url, state)
+    }
+
+    fn refresh_configured_adapter(base_url: &str) -> UnicomBlobAdapter {
+        UnicomBlobAdapter::new(UnicomConfig {
+            refresh_token: Some(TokenSource::Static {
+                bearer: "legacy-refresh-token".to_string(),
+            }),
+            ..mock_unicom_adapter(base_url, "legacy-access-token").config
+        })
+        .expect("refresh adapter should build")
+    }
+
+    #[tokio::test]
+    async fn refresh_access_token_updates_cache_and_returns_rotated_pair() {
+        let (base_url, state) = start_refresh_mock().await;
+        let adapter = refresh_configured_adapter(&base_url);
+
+        let pair = adapter
+            .refresh_access_token()
+            .await
+            .expect("refresh should succeed")
+            .expect("refresh should return a rotated pair");
+
+        assert_eq!(pair.access_token, "fresh-access-token");
+        assert_eq!(pair.refresh_token.as_deref(), Some("fresh-refresh-token"));
+
+        let params = state.refresh_params.lock().unwrap();
+        assert_eq!(params.len(), 1, "exactly one api-user refresh call");
+        assert_eq!(params[0]["refreshToken"], "legacy-refresh-token");
+        assert_eq!(params[0]["clientSecret"], "XFmi9GS2hzk98jGX");
+
+        assert_eq!(
+            adapter.effective_access_token().expect("cached token"),
+            "fresh-access-token",
+            "the in-memory cache must serve the rotated access token"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_json_retries_once_after_refresh_on_refreshable_code() {
+        let (base_url, state) = start_refresh_mock().await;
+        let adapter = refresh_configured_adapter(&base_url);
+
+        let result = adapter
+            .dispatch_json(QUERY_ALL_FILES_OPERATION, json!({ "spaceType": "0" }))
+            .await
+            .expect("dispatch should succeed after an auto-refresh retry");
+
+        assert_eq!(result.code, "0000");
+        assert_eq!(
+            *state.wohome_calls.lock().unwrap(),
+            2,
+            "one 9999 then one retry with the refreshed token"
+        );
+        assert_eq!(state.refresh_params.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_json_does_not_retry_without_refresh_token() {
+        let (base_url, _state) = start_refresh_mock().await;
+        let adapter = mock_unicom_adapter(&base_url, "legacy-access-token");
+
+        let error = adapter
+            .dispatch_json(QUERY_ALL_FILES_OPERATION, json!({ "spaceType": "0" }))
+            .await
+            .expect_err("dispatch must still fail when no refresh token is configured");
+        assert!(format!("{error}").contains("RSP_CODE=9999"));
+    }
+
+    #[test]
+    fn extract_rsp_code_parses_upstream_code() {
+        let refreshable = BlobError::Upstream(
+            "QueryAllFiles returned RSP_CODE=9999 (token expired)".to_string(),
+        );
+        assert_eq!(extract_rsp_code(&refreshable).as_deref(), Some("9999"));
+
+        let other = BlobError::Upstream("network unreachable".to_string());
+        assert_eq!(extract_rsp_code(&other), None);
     }
 }
