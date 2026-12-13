@@ -85,6 +85,6 @@ Recorded as accepted; none block the merge under ADR-007 (only majors gate):
 - ADR-007: `docs/decisions/ADR-007-high-tier-review-gate.md`.
 - Change & deployment: `docs/ccbg-remaining-work.md` (2026-12-14),
   `docs/reliability-remediation-todo.md` (Telecom family OpenAPI auto-refresh).
-- Deployed `.49` (CT 104): `gatewayd 0.1.12`, sha `16502ade…`, PID `194113`,
+- Deployed `.49` (CT 104, 2026-12-14): initially `gatewayd 0.1.12`, sha `16502ade…`, PID `194113`; redeployed to the reviewed head `2aa779c` (sha `1305171a…`, PID `194777`, `NRestarts=0`, healthz `61080` healthy, SMB sidecar running). Data plane still degraded by the pre-existing Unicom `RSP_CODE=1001` (R5, operator credential capture).
   `NRestarts=0`, smoke PASS. Data plane still degraded by the pre-existing
   Unicom `RSP_CODE=1001` (R5, operator credential capture).
