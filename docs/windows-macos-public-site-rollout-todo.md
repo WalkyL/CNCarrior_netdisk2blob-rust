@@ -124,7 +124,7 @@ scripts/check-native-package-smoke.sh
 - [x] catalog、license、local public-boundary、package-structure、release-asset-merge、offline backup drill、provenance/checksum 和 local S3 loopback smoke 通过。
 - [x] WS-002、PKG-001 以及已执行的 catalog/public-boundary/license/native package-script/native package-structure checks 有 fresh evidence；这些结果不代表 real Windows/macOS runtime 或 formal release。
 - [ ] PKG-004 Homebrew/winget template rendering 和 dry-run lint：本轮没有 fresh evidence，仍 pending。
-- [ ] CI-001 aggregate release gate：在 formatter baseline 处 exit 1；SMB aggregate 仍受 host-tooling/interoperability 限制，real-host verification 仍 pending。
+- [ ] CI-001 aggregate release gate：formatter baseline、license-check、catalog-lint、cloudflare-fingerprint、onedrive-parking/restore-checklist、backup-restore-drill、SMB aggregate、native-package-scripts、native-package-smoke、release-asset-merge、s3-smoke、git diff --check 全过（2026-12-14）；唯一 blocker = `cargo test --workspace` 的 3 个**既存 WAL 并发 flake**（487/490 过，各自隔离重跑全过，前次会话同分裂，非 R12/R8 引入）。
 - [ ] browser installation-page acceptance、`.43` smoke/manual acceptance、Windows/macOS real-host background execution、signing/notarization、operator credentials、formal release、public upload 和 provenance publication。
 - [ ] native Linux packaging 与 SMB aggregate：当前受 host-tooling/interoperability 限制，未宣称通过。
 

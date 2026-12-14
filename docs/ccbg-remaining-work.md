@@ -77,6 +77,7 @@
 - **证据(2026-12-14)**:
   - Task 3 门套件全绿:`bash -n`(check-release-ready/release-local/build-native/build-lxc/build-openwrt + deploy/lxc/{install,smoke,rollback} + deploy/openwrt/{install,smoke} 共 10 个);`test-native-package-scripts.sh` **10/10**(含新增 [10/10] OpenWrt 包 init.d CRLF 归一化回归);`check-native-package-smoke.sh`;`test-release-asset-merge-scripts.sh`;`test-smb-sidecar-host-all.sh`(baseline 集成 6/6;runtime/recovery/systemd 阶段因缺 `python3+rclone+smbd+smbpasswd+mountpoint` host 依赖 SKIP,非仓库缺陷)。
   - 包结构 smoke:用 R12 后 `x86_64-unknown-linux-gnu` release ELF 重建——LXC 包(35 文件,ELF gatewayd+smb-sidecar-host,MANIFEST 全 OK,脚本 LF)、OpenWrt 包(36 文件,ELF gatewayd+mcp-server,MANIFEST 全 OK,init.d/ccbg+install+smoke+luci Makefile 全 LF,luci-app-ccbg 在位)。
+  - 聚合门 `check-release-ready.sh`(2026-12-14):除 `cargo test --workspace` 的 3 个**既存 WAL 并发 flake**外全绿——487/490 过,`object_action_core_surfaces_wal_commit_warning_without_rollback`/`object_action_core_rolls_back_after_metadata_failure`/`object_action_delete_writes_replayable_wal_metadata` 在**全并行负载**下失败、各自隔离重跑**全过**;前次会话同 487/3 分裂,非 R12/R8 引入,归 CI-001(聚合门未达全绿)。
   - **修复缺陷**:`build-openwrt-lite-package.sh` 未做 LF 归一化 → 打包 `init.d/ccbg` 带 CRLF(busybox ash `$'{\r'` 语法错误);已镜像 `build-lxc-package.sh` 的 `sed -i 's/\r$//'` 加归一化,回归步骤 [10/10] 先 RED 后 GREEN。
 - **应做**:real-host OpenWrt/LXC 安装 smoke 仍待(需真实目标,见 R9/R10)。
 - **落点**:`deploy/openwrt/`、`deploy/lxc/`。
