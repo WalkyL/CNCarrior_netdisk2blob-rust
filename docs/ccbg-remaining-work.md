@@ -18,7 +18,7 @@
 | R5 | 部署机 ccbg01 联通凭据刷新 | P0 | **未完成**(运维):`192.168.1.49` `RSP_CODE=1001 无效登录信息`,`readyz=503`/`ListBuckets=500`,需操作者刷新凭据 | 运维(仓库外) |
 | R6 | Homebrew/winget 模板渲染 + 发布 | P1 | **部分**:新增渲染步骤 `scripts/render-package-manifests.py`(`45770f7`);winget 3/3 渲染+YAML 校验过(`target/package-manifests/winget/`);Homebrew 渲染被 R4 macOS 产物阻塞;发布未做 | `packaging/` |
 | R7 | 正式 release + 公网上传 + provenance 发布 | P1 | **部分**:本地 RC `v0.1.13-rc1` 已暂存(2026-12-13)于 `target/release-local/v0.1.13-rc1/`(LXC+Windows 产物+checksums+provenance);formal release/公网上传/provenance 发布未做(需外部 + GitHub 令牌) | `scripts/` + `public/cloudflare/` |
-| R8 | OpenWrt/容器包结构 smoke | P1 | **部分**:`deploy/openwrt/`、`deploy/lxc/` 在;fresh Task 3/4 证据未做 | `deploy/` |
+| R8 | OpenWrt/容器包结构 smoke | P1 | **基本完成**:Task 3/4 门套件 fresh 全过(2026-12-14;bash -n ×10、native-package-scripts 10/10、native-package-smoke、release-asset-merge、smb-sidecar-host baseline 集成;runtime/recovery/systemd 因缺 SMB 运行时栈 host 依赖 SKIP);LXC+OpenWrt 包用 R12 后 Linux ELF 重建,树形/ELF/MANIFEST/脚本 LF 全验过;修复 `build-openwrt-lite-package.sh` 未归一化 CRLF 致打包 `init.d/ccbg` 带 CRLF(busybox ash 崩)缺陷(回归步骤 [10/10]) | `deploy/` |
 | R9 | `.43` release-candidate smoke | P1 | **未完成** | 发布/运维 |
 | R10 | SMB 聚合真机验证 | P2 | **未完成**:host-tooling/互操作限制,未声称通过 | `deploy/lxc/ccbg-smb-sidecar*` + `docs/smb-sidecar-host-test-matrix.md` |
 | R11 | 三家运营商完整真实读写回归 | P2 | **未完成**(运维):需实时凭据 + 新验收 | provider crates + 运维 |
@@ -73,8 +73,12 @@
 - **落点**:`scripts/` + `public/cloudflare/`。
 
 ### R8. OpenWrt/容器包结构 smoke
-- **现状**:`deploy/openwrt/`(含 luci-app-ccbg)、`deploy/lxc/` 在;本轮无 fresh Task 3/4 证据。
-- **应做**:补 OpenWrt/容器包结构 smoke 证据(`scripts/check-release-ready.sh` 相关路径)。
+- **现状**:`deploy/openwrt/`(含 luci-app-ccbg)、`deploy/lxc/` 在;Task 3/4 门套件 fresh 证据已做(2026-12-14)。
+- **证据(2026-12-14)**:
+  - Task 3 门套件全绿:`bash -n`(check-release-ready/release-local/build-native/build-lxc/build-openwrt + deploy/lxc/{install,smoke,rollback} + deploy/openwrt/{install,smoke} 共 10 个);`test-native-package-scripts.sh` **10/10**(含新增 [10/10] OpenWrt 包 init.d CRLF 归一化回归);`check-native-package-smoke.sh`;`test-release-asset-merge-scripts.sh`;`test-smb-sidecar-host-all.sh`(baseline 集成 6/6;runtime/recovery/systemd 阶段因缺 `python3+rclone+smbd+smbpasswd+mountpoint` host 依赖 SKIP,非仓库缺陷)。
+  - 包结构 smoke:用 R12 后 `x86_64-unknown-linux-gnu` release ELF 重建——LXC 包(35 文件,ELF gatewayd+smb-sidecar-host,MANIFEST 全 OK,脚本 LF)、OpenWrt 包(36 文件,ELF gatewayd+mcp-server,MANIFEST 全 OK,init.d/ccbg+install+smoke+luci Makefile 全 LF,luci-app-ccbg 在位)。
+  - **修复缺陷**:`build-openwrt-lite-package.sh` 未做 LF 归一化 → 打包 `init.d/ccbg` 带 CRLF(busybox ash `$'{\r'` 语法错误);已镜像 `build-lxc-package.sh` 的 `sed -i 's/\r$//'` 加归一化,回归步骤 [10/10] 先 RED 后 GREEN。
+- **应做**:real-host OpenWrt/LXC 安装 smoke 仍待(需真实目标,见 R9/R10)。
 - **落点**:`deploy/openwrt/`、`deploy/lxc/`。
 
 ### R9. `.43` release-candidate smoke

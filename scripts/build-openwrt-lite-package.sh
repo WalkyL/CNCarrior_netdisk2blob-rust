@@ -88,6 +88,17 @@ if [ -d "${ROOT_DIR}/deploy/openwrt/luci-app-ccbg" ]; then
   cp -R "${ROOT_DIR}/deploy/openwrt/luci-app-ccbg" "${DIST_DIR}/${PACKAGE_NAME}/luci-app-ccbg"
 fi
 
+# The release build host is Windows. Normalize packaged shell scripts, the
+# init.d script, and the LuCI Makefile to LF so OpenWrt's busybox ash and
+# Make don't see `bash\r` or CRLF-terminated init hooks.
+sed -i 's/\r$//' \
+  "${DIST_DIR}/${PACKAGE_NAME}/init.d/ccbg" \
+  "${DIST_DIR}/${PACKAGE_NAME}/scripts/install.sh" \
+  "${DIST_DIR}/${PACKAGE_NAME}/scripts/smoke.sh"
+if [ -d "${DIST_DIR}/${PACKAGE_NAME}/luci-app-ccbg" ]; then
+  sed -i 's/\r$//' "${DIST_DIR}/${PACKAGE_NAME}/luci-app-ccbg/Makefile"
+fi
+
 {
   echo "package=${PACKAGE_NAME}"
   echo "rust_target=${TARGET:-host}"

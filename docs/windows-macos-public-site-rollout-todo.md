@@ -135,7 +135,7 @@ Task 4 使用用户批准的 C: backing store 和逻辑 worktree target 路径�
 - [ ] 首页和 `/install/` 安装入口通过人工浏览器验收
 - [x] Windows/macOS 包结构 smoke 已进入 `scripts/check-release-ready.sh`
 - [x] 本地 LXC release artifact 与 native package-structure/scripts smoke 通过；real-host verification pending
-- [ ] OpenWrt/container package-structure smoke 通过：本轮没有 fresh Task 3/4 evidence，仍 pending
+- [x] OpenWrt/container package-structure smoke 通过：Task 3/4 门套件 fresh 证据已做（2026-12-14；含 `build-openwrt-lite-package.sh` CRLF 归一化修复 + 回归 [10/10]）；real-host verification pending
 - [ ] `.43` release candidate smoke 通过
 - [ ] Windows 真机后台常驻路径通过（script/package path complete; real-host verification pending）
 - [ ] macOS 真机 `launchd` 路径通过（script/package path complete; real-host verification pending）

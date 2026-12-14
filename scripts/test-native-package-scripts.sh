@@ -7,6 +7,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${TMPDIR:-/tmp}/ccbg-native-package-script-tests"
 BUILD_SCRIPT="${ROOT_DIR}/scripts/build-native-package.sh"
 SMOKE_SCRIPT="${ROOT_DIR}/scripts/check-native-package-smoke.sh"
+OPENWRT_BUILD_SCRIPT="${ROOT_DIR}/scripts/build-openwrt-lite-package.sh"
 BACKUP_DIR="${ROOT_DIR}/target/native-package-script-tests-backup"
 SCRIPT_SMOKE_PACKAGES=(
   ccbg-windows-nozip-smoke
@@ -32,6 +33,27 @@ backup_target_release_dir() {
   fi
 }
 
+# build-openwrt-lite-package.sh wipes its whole dist dir, so snapshot it.
+backup_openwrt_dist_dir() {
+  local backup_path="${BACKUP_DIR}/openwrt-lite"
+  local dist_dir="${ROOT_DIR}/target/openwrt-lite"
+  rm -rf "${backup_path}"
+  mkdir -p "${backup_path}"
+  if [ -d "${dist_dir}" ]; then
+    cp -R "${dist_dir}" "${backup_path}/openwrt-lite"
+  fi
+}
+
+restore_openwrt_dist_dir() {
+  local backup_path="${BACKUP_DIR}/openwrt-lite"
+  local dist_dir="${ROOT_DIR}/target/openwrt-lite"
+  rm -rf "${dist_dir}"
+  if [ -d "${backup_path}/openwrt-lite" ]; then
+    mkdir -p "$(dirname "${dist_dir}")"
+    cp -R "${backup_path}/openwrt-lite" "${dist_dir}"
+  fi
+}
+
 restore_target_release_dir() {
   local target="$1"
   local backup_path="${BACKUP_DIR}/${target}"
@@ -47,6 +69,7 @@ cleanup() {
   restore_target_release_dir "x86_64-pc-windows-gnu"
   restore_target_release_dir "x86_64-apple-darwin"
   restore_target_release_dir "aarch64-unknown-linux-musl"
+  restore_openwrt_dist_dir
   for package_name in "${SCRIPT_SMOKE_PACKAGES[@]}"; do
     rm -rf "${ROOT_DIR}/target/native-packages/${package_name}" \
            "${ROOT_DIR}/target/native-packages/${package_name}.zip" \
@@ -54,6 +77,7 @@ cleanup() {
            "${ROOT_DIR}/target/native-packages/${package_name}.tar.gz" \
            "${ROOT_DIR}/target/native-packages/${package_name}.tar.gz.sha256"
   done
+  rm -rf "${ROOT_DIR}/target/openwrt-lite/ccbg-openwrt-crlf-smoke"
   rm -rf "${BACKUP_DIR}"
   rm -rf "${WORK_DIR}"
 }
@@ -65,6 +89,7 @@ mkdir -p "${WORK_DIR}"
 backup_target_release_dir "x86_64-pc-windows-gnu"
 backup_target_release_dir "x86_64-apple-darwin"
 backup_target_release_dir "aarch64-unknown-linux-musl"
+backup_openwrt_dist_dir
 
 expect_fail() {
   local label="$1"
@@ -156,6 +181,20 @@ expect_pass \
   bash "${SMOKE_SCRIPT}"
 if [ ! -f "${release_probe_dir}/sentinel-before-smoke.txt" ]; then
   echo "native package smoke did not restore target release contents" >&2
+  exit 1
+fi
+
+echo "[10/10] openwrt package normalizes init script line endings"
+mkdir -p "${ROOT_DIR}/target/aarch64-unknown-linux-musl/release"
+printf 'fake gatewayd\n' > "${ROOT_DIR}/target/aarch64-unknown-linux-musl/release/gatewayd"
+chmod +x "${ROOT_DIR}/target/aarch64-unknown-linux-musl/release/gatewayd"
+printf 'fake mcp-server\n' > "${ROOT_DIR}/target/aarch64-unknown-linux-musl/release/mcp-server"
+chmod +x "${ROOT_DIR}/target/aarch64-unknown-linux-musl/release/mcp-server"
+expect_pass \
+  "openwrt-crlf-normalized" \
+  env CCBG_OPENWRT_PACKAGE_NAME=ccbg-openwrt-crlf-smoke bash "${OPENWRT_BUILD_SCRIPT}" --skip-build --target aarch64-unknown-linux-musl
+if grep -q $'\r' "${ROOT_DIR}/target/openwrt-lite/ccbg-openwrt-crlf-smoke/init.d/ccbg"; then
+  echo "openwrt package init.d/ccbg still contains CRLF line endings" >&2
   exit 1
 fi
 
