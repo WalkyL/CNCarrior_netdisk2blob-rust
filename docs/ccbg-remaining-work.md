@@ -12,7 +12,7 @@
 | # | 任务 | 优先级 | 现状(核实) | 落点 |
 |---|------|------|------|------|
 | R1 | 工作区 `cargo fmt` 全量对齐 | P0 | **已完成**(2026-12-13):`cargo fmt --all` 已提交 `c98e94e`,`--check` 通过 | 全 workspace |
-| R2 | 公网站点安装优先改版浏览器验收 | P0 | **部分**:`public/cloudflare/{index.html,install/index.html,data/install-catalog.json}` 在,本地静态检查过;浏览器人工验收未做 | `public/cloudflare/` |
+| R2 | 公网站点安装优先改版浏览器验收 | P0 | **已完成**(2026-12-16):LIVE `/` 与 `/install/` 在 Edge 157 真实视口(1440 / 393,`Emulation.setDeviceMetricsOverride`)验收通过 —— 首屏安装入口齐全(topbar 安装 + hero CTA + 安装控制台 + app.js 渲染的 5 summary / 11 catalog 卡片)、0 个旧主题标记(新主题 `shell/topbar/hero/install-console/card` 全在,无内联 `<style>`、无 legacy 类)、`hasHorizScroll=false` 且 `clippedOverflow=0`(超宽 `<code>` 全被 `pre{overflow-x:auto}` 容纳可滚动) | `public/cloudflare/` |
 | R3 | Windows 真机后台常驻路径验收 | P0 | **已完成**(2026-12-13,DESKTOP-IFIFI85):native 包构建+smoke 过;install.ps1 修复 pwsh7 `Limited` + 注入控制 API key(`a035035`);任务 `CCBG-GatewayD` Running,`/healthz` 200,admin SPA 200 | `deploy/windows/` |
 | R4 | macOS 真机 launchd 路径 + 签名/公证 | P0 | **部分**:`deploy/macos/{install.sh,online.agi2030.ccbg.gatewayd.plist.template,uninstall.sh}` 在;launchd real-host 验收未做;Gatekeeper 签名/公证未配置 | `deploy/macos/` |
 | R5 | 部署机 ccbg01 联通凭据刷新 | P0 | **未完成**(运维):`192.168.1.49` `RSP_CODE=1001 无效登录信息`,`readyz=503`/`ListBuckets=500`,需操作者刷新凭据 | 运维(仓库外) |
@@ -36,7 +36,7 @@
 - **落点**:全 workspace(以 `cargo fmt --all` 为准)。
 
 ### R2. 公网站点安装优先改版浏览器验收
-- **现状**:`public/cloudflare/index.html`、`install/index.html`、`data/install-catalog.json` 已在;`scripts/check-cloudflare-public-fingerprint.py` 与本地静态检查通过;浏览器人工验收未做。
+- **现状**:`public/cloudflare/index.html`、`install/index.html`、`data/install-catalog.json` 已在;`scripts/check-cloudflare-public-fingerprint.py` 与本地静态检查通过;LIVE 浏览器验收 2026-12-16 完成(见进展记录)。
 - **应做**:打开 `carrier-disk-gateway.agi2030.online` `/` 与 `/install/` 人工验收首屏安装入口、无旧主题残留、移动端不溢出。
 - **落点**:`public/cloudflare/`。
 
@@ -168,3 +168,12 @@
 - **ADR-007 双评审**:GLM-5.3 v9→v12 逐轮收口(v12 = No blockers,**Recommendation: accept**);kimi-k3 v13 = No blockers,**Recommendation: accept**(0 minor + 2 questions + 2 nits + 5 nanos,v12 七项确认落地;Q1 审计 `consistency_note` 对齐 `object_batch` 英文约定、Q2 `docs/` 无索引故追踪器为唯一索引、N1 显式字面量风格保持、N2 rustfmt hunk 保持,Na1–Na5 全部落地)。评审记录见设计文档 §7「ADR-007 评审记录」。
 - **验证**:`cargo fmt --all` 干净;`cargo test -p gatewayd metadata_rebuild` 20/20;受影响 crate 全量 object-crypto 37 + provider-telecom 36 + provider-unicom 32 + provider-mobile 37 = 142 passed / 0 failed。
 - **门禁池说明**:kimi-k3 走 Dev-2 key(`sk-Ws4p…`)时池耗尽(429)数十次;换 Dev-1 key(`sk-5LIX…`,与 GLM 共用配额)后首试即返回。同一网关两个 key 的池独立。
+
+### 2026-12-16(R2 公网站点安装优先改版浏览器验收,已完成)
+
+- **R2 已完成**:LIVE `https://carrier-disk-gateway.agi2030.online/` 与 `/install/` 双页面、桌面(1440×900)与移动(393×852)四组真实视口验收通过。环境:Windows 宿主 Edge(`Edg/157.0.4341.60`)`--headless=new` + `--remote-debugging-port`,CDP `Target.createTarget` 显式导航 + `Emulation.setDeviceMetricsOverride` 定真视口(Node 24 内置 `WebSocket` 自写 CDP 探针,不引入依赖)。
+- **首屏安装入口(通过)**:`/` — topbar 导航含「安装」、hero H1「把运营商云盘转换为本地 S3 块存储」、主 CTA「查看一键安装命令」(`.button.primary`)、次 CTA「查看 GitHub Release 列表」、hero 右侧 `install-console`「推荐安装 / PVE LXC / Linux」+ `curl -fsSLO …/downloads/latest/ccbg-lxc-package.tar.gz` + Copy,`#install-summary` 由 `app.js` 从 `data/install-catalog.json` 渲染 **5** 张平台卡。`/install/` — hero H1「选择平台,按发布包命令启动本地网关」、CTA「查看命令」、`install-console` 双段(macOS `Experimental package` / Windows `PowerShell`)+ Copy,`#install-catalog-root[data-install-catalog]` 渲染 **11** 张 catalog 卡(`noscript` 降级提示在位)。
+- **无旧主题残留(通过)**:LIVE HTML 逐个探测旧主题标记 `old-theme`/`legacy-`/`#f5f7fa`/`#eaeef2`/`hero__`/`install-btn`/`section-title`/`class="main"`/`data-theme` 全为 **0**;新主题标记 `class="shell"`/`topbar`/`hero-copy`/`eyebrow`/`install-console`/`card` 均在,`/assets/styles.css`(8620 B,fingerprint `ccbg-0.1.10-walky-20260609`)与 `/assets/app.js` 已挂;无内联 `<style>`(0)。`getComputedStyle` 取色 `rgb(240,246,252)` = 新主题 `--text`,证明样式表生效而非旧主题兜底。`/install/` 里 Cloudflare 注入的 `cdn-cgi/challenge-platform` 隐藏 iframe/script 属 CDN 注入,与站点主题无关。
+- **移动端不溢出(通过)**:真实 393 视口下四例 `document.documentElement.scrollWidth == clientWidth`(`hasHorizScroll=false`),且「未被任何祖先 overflow 裁剪的超视口元素」计数 `clippedOverflow=0`;`pre` 逐个 `scrollWidth>clientWidth` 且 `overflowX:auto`(`scrollable:true`,共 1–6 个,随页面),即超长安装命令在代码块内横向滚动、不造成页面级横滚。`<meta name="viewport" content="width=device-width, initial-scale=1">` 四例均在。
+- **方法学说明**:Edge `--headless=new` 的 `--window-size` 有最小宽度钳制(393 会被钳到 504,`innerWidth` 实测 504),故移动端测量必须走 `Emulation.setDeviceMetricsOverride`;另需先 `Target.enable` 再 `Target.attachToTarget(flatten)` 才返回 `sessionId`,CDP 响应在 `result` 之下。首屏截图见 `D:\UserTemp\r2\`(home/install × desktop/mobile,含真实视口版 `v2-*.png`)。
+- **非阻塞观察(记入 R7,不改 R2 判定)**:①LIVE provenance fingerprint 仍为 `ccbg-0.1.10-walky-20260609`,即 `0.1.13` 产物尚未上公网,属 R7 正式发布范畴;②`install-console` 底部 `.console-footer` 在 1440 桌面把「全部平台」链接挤成竖排(>900px 双栏 + footer 长文案),`<pre>` 内 curl 长命令在静态截图中被裁到 `…/downloads/l…`(可横向滚动,非溢出)。均为观感项,不阻断 R2。
