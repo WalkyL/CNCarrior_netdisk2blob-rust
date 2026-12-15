@@ -22,7 +22,7 @@
 | R9 | `.43` release-candidate smoke | P1 | **未完成** | 发布/运维 |
 | R10 | SMB 聚合真机验证 | P2 | **未完成**:host-tooling/互操作限制,未声称通过 | `deploy/lxc/ccbg-smb-sidecar*` + `docs/smb-sidecar-host-test-matrix.md` |
 | R11 | 三家运营商完整真实读写回归 | P2 | **未完成**(运维):需实时凭据 + 新验收 | provider crates + 运维 |
-| R12 | 网盘索引就地重建(目录丢失后从网盘对象重建索引) | P1 | **已实现**:引擎 + `POST /api/metadata-rebuild` 端点（dry-run 默认）+ 单测通过；契约与语义边界见 `docs/metadata-rebuild-design.md` 及 `docs/decisions/ADR-008-metadata-rebuild-port-contract.md` | gatewayd metadata-rebuild + metadata-store |
+| R12 | 网盘索引就地重建(目录丢失后从网盘对象重建索引) | P1 | **已完成**(2026-12-15):引擎 + `POST /api/metadata-rebuild` 端点（dry-run 默认）+ 20 个回归测试;ADR-007 双评审 APPROVE（GLM-5.3 v12 + kimi-k3 v13 @max）后提交 `b0ac3be`;契约与语义边界见 `docs/metadata-rebuild-design.md` 及 `docs/decisions/ADR-008-metadata-rebuild-port-contract.md` | gatewayd metadata-rebuild + metadata-store |
 
 > 现状标记:未通过/未完成 = 源码或门禁判定未达;部分 = 脚本/产物已在仓库、真机或外部验收未做。Parking(默认不启用)与实验宿主不在本清单推进范围内。
 
@@ -161,3 +161,10 @@
 - **ADR-007 高阶审核**:双模型 @max(glm-5.3 + kimi-k3)四轮。首轮双 REJECT(res_code 用 `json_lookup_string` 与代码不符、refresh_token 不 cache-first、持久化失败中断刷新、两处 res_code 块复制、magic string、缺 env 文档、命名与联通不一致、投机小写 casing 等);第二轮 kimi-k3 剩 1 major(两处文档引旧标识符)+minor、glm-5.3 剩 major(双 crate 复制 `write_token_file`/persist)+minor(默认子串冗余 `expired`、空串语义、CRLF 幻影 churn 根源为 prompt 生成器、unicom 无关 reformat、缺 401/负路径测试等);第三轮双 REJECT 同一 major(`refresh_error_substrings_for` 文档串入 `write_token_file` 残留 2 行)+minor(测试复用 `refresh_test_adapter`、blob-core 新 API 缺直接单测、token_cache 缺优先级文档、write_token_file 文档未述 power-loss、文档计数、gate UTF-8 捆绑等);第四轮**双 APPROVE**(仅余非阻塞 minor:persist File 源无端到端测试、numeric res_code 无直接测试、referer `_DEFAULT` 命名、错误文本拼接重复等,均记录于 evidence README 并接受)。全部修复含:共享 `blob_core::TokenPair`+`write_token_file`/`persist_token_pair`(两 provider 委托)、`json_lookup_code`、refresh_token cache-first、best-effort 持久化+`tracing::warn!`、提取 `refreshable_res_code_error`/`refresh_failed_error`、表单/默认值/子串常量、改名 `effective_access_token`/`should_auto_refresh`、构造期预计算子串、原子写、去 `expired` 裸子串、空串回退默认、absent `result` 显式报错、401/非命中/刷新失败 3 测试、blob-core 4 直接单测、unicom 无无关 churn。结论+证据:`docs/reviews/2026-12-14-telecom-refresh/`。电信 best-effort 持久化与联通(仍 `?` 传播)为刻意分歧:电信在只读/injected 凭据目录下仍以内存缓存自愈,持久化失败仅 `warn!` 不中断刷新。已知限制(与联通同形):无 single-flight,并发过期的两个请求可能各自调用 refreshToken.do;若为一次性轮换 refresh_token,落败请求可能表面 `auto-refresh also failed` 而缓存已持有新对,后续可加刷新互斥。
 - **部署**:`.49`(CT 104)已部署,初始为 `08f8fec` 时代 `gatewayd 0.1.12`(sha `16502ade…`,PID 194113);ADR-007 加固合并(`2aa779c`)后重部署为 sha `1305171a…`(PID 194777,`NRestarts=0`,healthz `61080` healthy,SMB 侧车运行,smoke PASS),包经 PVE `pct push 104`+`install.sh --enable-smb-sidecar`。数据面仍因既有联通 `RSP_CODE=1001` 降级(R5)。
 - **运维剩余**:一次性捕获有效家庭空间 `access_token`+`refresh_token` 并配置 `CCBG_TELECOM_TOKEN_FILE`/`CCBG_TELECOM_REFRESH_TOKEN_FILE`(推荐文件源,刷新后自动回写,重启不丢),之后家庭空间可自愈过期,无需人工重捕获。
+
+### 2026-12-15(R12 网盘索引就地重建,提交 `b0ac3be`)
+
+- **R12 已完成**:引擎 `rebuild_metadata_index` + `POST /api/metadata-rebuild`(dry_run 默认 true;execute 在全局变更锁下;每次执行落审计)落地,契约变更 `docs/decisions/ADR-008-metadata-rebuild-port-contract.md`(`BlobBackend::user_visible_object_key` 端口,默认实现后向兼容,telecom/unicom/mobile 覆盖 strip 托管根前缀),设计文档 `docs/metadata-rebuild-design.md`(边界、资源预算、延后项)。
+- **ADR-007 双评审**:GLM-5.3 v9→v12 逐轮收口(v12 = No blockers,**Recommendation: accept**);kimi-k3 v13 = No blockers,**Recommendation: accept**(0 minor + 2 questions + 2 nits + 5 nanos,v12 七项确认落地;Q1 审计 `consistency_note` 对齐 `object_batch` 英文约定、Q2 `docs/` 无索引故追踪器为唯一索引、N1 显式字面量风格保持、N2 rustfmt hunk 保持,Na1–Na5 全部落地)。评审记录见设计文档 §7「ADR-007 评审记录」。
+- **验证**:`cargo fmt --all` 干净;`cargo test -p gatewayd metadata_rebuild` 20/20;受影响 crate 全量 object-crypto 37 + provider-telecom 36 + provider-unicom 32 + provider-mobile 37 = 142 passed / 0 failed。
+- **门禁池说明**:kimi-k3 走 Dev-2 key(`sk-Ws4p…`)时池耗尽(429)数十次;换 Dev-1 key(`sk-5LIX…`,与 GLM 共用配额)后首试即返回。同一网关两个 key 的池独立。
