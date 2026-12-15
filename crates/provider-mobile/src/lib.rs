@@ -2130,6 +2130,28 @@ impl BlobBackend for MobileBlobAdapter {
         "mobile-cloud-drive"
     }
 
+    fn user_visible_object_key(
+        &self,
+        container: &str,
+        provider_key: &str,
+    ) -> Result<String, BlobError> {
+        let provider_key = normalize_object_key(provider_key);
+        if provider_key.is_empty() {
+            return Err(BlobError::NotFound("object key is empty".to_string()));
+        }
+        let managed_root = self.managed_container_root(container)?;
+        let prefix = format!("{}/", managed_root);
+        provider_key
+            .strip_prefix(&prefix)
+            .map(|key| key.to_string())
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                BlobError::Upstream(format!(
+                    "object key {provider_key:?} is not under managed root {prefix:?}"
+                ))
+            })
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             read: true,
@@ -3164,6 +3186,44 @@ mod tests {
                 .managed_object_key("bucket-a", "folder/file.txt")
                 .expect("object path"),
             "ccbg-managed/bucket-a/folder/file.txt"
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_strips_managed_prefix() {
+        let adapter = MobileBlobAdapter::new(sample_config()).expect("adapter");
+        assert_eq!(
+            adapter
+                .user_visible_object_key("bucket-a", "ccbg-managed/bucket-a/folder/file.txt")
+                .expect("stripped key"),
+            "folder/file.txt"
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_outside_managed_root() {
+        let adapter = MobileBlobAdapter::new(sample_config()).expect("adapter");
+        assert!(
+            adapter
+                .user_visible_object_key("bucket-a", "foreign-root/bucket-a/folder/file.txt")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_empty_key() {
+        let adapter = MobileBlobAdapter::new(sample_config()).expect("adapter");
+        assert!(adapter.user_visible_object_key("bucket-a", "").is_err());
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_empty_strip_result() {
+        let adapter = MobileBlobAdapter::new(sample_config()).expect("adapter");
+        // Folder-marker shape: exactly "{managed_root}/{container}/" strips to "".
+        assert!(
+            adapter
+                .user_visible_object_key("bucket-a", "ccbg-managed/bucket-a/")
+                .is_err()
         );
     }
 

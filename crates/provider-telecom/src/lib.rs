@@ -701,6 +701,7 @@ impl TelecomBlobAdapter {
         provider_key
             .strip_prefix(prefix.as_str())
             .map(str::to_string)
+            .filter(|key| !key.is_empty())
             .ok_or_else(|| {
                 BlobError::NotFound(format!(
                     "object is outside managed root for {container}: {provider_key}"
@@ -3121,6 +3122,14 @@ impl BlobBackend for TelecomBlobAdapter {
             max_single_download_bytes: self.config.max_single_download_bytes,
             upload_part_size_bytes: Some(self.upload_part_size_bytes()),
         }
+    }
+
+    fn user_visible_object_key(
+        &self,
+        container: &str,
+        provider_key: &str,
+    ) -> Result<String, BlobError> {
+        TelecomBlobAdapter::user_visible_object_key(self, container, provider_key)
     }
 
     async fn health(&self) -> Result<ServiceHealth, BlobError> {
@@ -5726,6 +5735,96 @@ AwIDAQAB\n\
             refresh_url: None,
         })
         .expect("telecom managed-root adapter should build")
+    }
+
+    #[test]
+    fn user_visible_object_key_strips_managed_prefix() {
+        let adapter =
+            mock_telecom_adapter_with_root_prefix("http://x", "browser", "cookie", "ccbg-managed");
+        assert_eq!(
+            adapter
+                .user_visible_object_key(TELECOM_ROOT_CONTAINER, "ccbg-managed/folder/file.txt")
+                .expect("stripped key"),
+            "folder/file.txt"
+        );
+    }
+
+    #[test]
+    fn trait_user_visible_object_key_delegates_to_inherent() {
+        // 经 trait 全限定调用，验证 `BlobBackend` 实现委托给同名 inherent 方法
+        // （inherent 在具体类型上遮蔽 trait 方法，普通 `.method()` 只测 inherent）。
+        let adapter =
+            mock_telecom_adapter_with_root_prefix("http://x", "browser", "cookie", "ccbg-managed");
+        assert_eq!(
+            BlobBackend::user_visible_object_key(
+                &adapter,
+                TELECOM_ROOT_CONTAINER,
+                "ccbg-managed/folder/file.txt"
+            )
+            .expect("stripped key"),
+            "folder/file.txt"
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_outside_managed_root() {
+        let adapter =
+            mock_telecom_adapter_with_root_prefix("http://x", "browser", "cookie", "ccbg-managed");
+        assert!(
+            adapter
+                .user_visible_object_key(TELECOM_ROOT_CONTAINER, "foreign-root/folder/file.txt")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_empty_key() {
+        let adapter =
+            mock_telecom_adapter_with_root_prefix("http://x", "browser", "cookie", "ccbg-managed");
+        assert!(
+            adapter
+                .user_visible_object_key(TELECOM_ROOT_CONTAINER, "")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_empty_strip_result() {
+        let adapter =
+            mock_telecom_adapter_with_root_prefix("http://x", "browser", "cookie", "ccbg-managed");
+        // Folder-marker shape: exactly "{managed_root}/" strips to "".
+        assert!(
+            adapter
+                .user_visible_object_key(TELECOM_ROOT_CONTAINER, "ccbg-managed/")
+                .is_err()
+        );
+    }
+
+    /// `list_objects` 返回的是相对 managed root 的 key（列表从 managed root 文件夹起）。
+    /// `root_prefix` 配置时这类 key 无法剥掉 `{managed_root}/` 前缀 → 失败，被索引重建
+    /// 逐对象计数（安全失败，不写错行）。测试钉住该形状，避免后续改动悄悄改变边界。
+    #[test]
+    fn user_visible_object_key_rejects_list_shaped_key_when_root_prefix_set() {
+        let adapter =
+            mock_telecom_adapter_with_root_prefix("http://x", "browser", "cookie", "ccbg-managed");
+        assert!(
+            adapter
+                .user_visible_object_key(TELECOM_ROOT_CONTAINER, "docs/alpha.txt")
+                .is_err()
+        );
+    }
+
+    /// `root_prefix` 未配置（托管根 = 根文件夹）时列表 key 即用户可见 key，直通。
+    /// 这是索引重建对 telecom 的受支持拓扑，须与上一测试配对以固定该边界。
+    #[test]
+    fn user_visible_object_key_passes_list_shaped_key_through_when_root_prefix_unset() {
+        let adapter = mock_telecom_adapter("http://x", "browser", "cookie", Some("t"));
+        assert_eq!(
+            adapter
+                .user_visible_object_key(TELECOM_ROOT_CONTAINER, "docs/alpha.txt")
+                .expect("list key is the user-visible key without a managed root"),
+            "docs/alpha.txt"
+        );
     }
 
     fn mock_upload_adapter(

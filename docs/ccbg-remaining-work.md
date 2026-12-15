@@ -22,6 +22,7 @@
 | R9 | `.43` release-candidate smoke | P1 | **未完成** | 发布/运维 |
 | R10 | SMB 聚合真机验证 | P2 | **未完成**:host-tooling/互操作限制,未声称通过 | `deploy/lxc/ccbg-smb-sidecar*` + `docs/smb-sidecar-host-test-matrix.md` |
 | R11 | 三家运营商完整真实读写回归 | P2 | **未完成**(运维):需实时凭据 + 新验收 | provider crates + 运维 |
+| R12 | 网盘索引就地重建(目录丢失后从网盘对象重建索引) | P1 | **已实现**:引擎 + `POST /api/metadata-rebuild` 端点（dry-run 默认）+ 单测通过；契约与语义边界见 `docs/metadata-rebuild-design.md` 及 `docs/decisions/ADR-008-metadata-rebuild-port-contract.md` | gatewayd metadata-rebuild + metadata-store |
 
 > 现状标记:未通过/未完成 = 源码或门禁判定未达;部分 = 脚本/产物已在仓库、真机或外部验收未做。Parking(默认不启用)与实验宿主不在本清单推进范围内。
 
@@ -101,6 +102,15 @@
 - **应做**:操作者提供实时凭据后完成实际验收。
 - **落点**:provider crates + 运维。
 
+### R12. 网盘索引就地重建(目录丢失后从网盘对象重建索引)
+- **动机**:网盘数据本身有冗余(网盘侧保证,字节不丢);但**目录(SQLite)丢失后,网盘上的块对象组织不起来**。SQLite 目录小而**可备份**,网盘对象须能从自身**重新组织出索引**,不依赖数据备份。
+- **现状(已具备的恢复地基)**:① 网盘对象 key 自描述——telecom 为 `{root_prefix}/{key}`(bucket 来自迭代上下文),unicom/mobile 为 `{prefix}/{container}/{key}`(`provider_object_key` + `user_visible_object_key` 可反推);② 加密对象头 `EncryptedObjectMetadata`(profile_id/key_id/algorithm/chunk_plaintext_bytes/plaintext_size/stored_size/content_type)嵌入对象内容(`read_envelope_header` 仅读头早停);③ 密钥材质独立于 SQLite(EnvVar/File/KMS/`credentials_dir/managed-encryption-keys/*.json`);④ SQLite 缺失时 `Connection::open` 自动建库(空库可启动)。
+- **缺口**:已补——引擎 `rebuild_metadata_index` + 端点 `POST /api/metadata-rebuild` 已落地,状态见上表。
+- **推荐方案**(默认):新控制平面端点 `/api/metadata-rebuild`(preview + execute,dry-run 默认,跑前备份 SQLite,`limit` 限流,审计字段);遍历配置 provider × bucket 的 `managed_root`,`list_objects` 全量,逐对象:读 50 字节判断加密(`CCBGENC1` magic)→ 解析头 → strip 前缀得 bucket/key → upsert `logical_objects`/`object_placements`/`object_protection_plans`;多 provider 副本合并(home 按配置 primary_provider 优先,其余进 sync_targets)。
+- **语义边界(近似,明示)**:home placement 与 protection_plan 为启发推断(原精确语义丢失);etag 取网盘对象 etag(非逻辑 etag);未加密对象经"无 CCBGENC1 magic"判定(magic 完整但头截断 → 损坏并跳过+计数);进行中 multipart/复制队列/WAL 不重建。
+- **配套**:`object-reconcile`(手动)仍负责"从健康副本写回损坏网盘"(对象级修复),与索引重建互补。
+- **落点**:gatewayd(`metadata-rebuild` 端点 + 引擎)+ metadata-store + 文档。
+
 ---
 
 ## 4. 执行顺序与验收
@@ -109,9 +119,10 @@
 2. **再 P0(R2–R5)**:R2/R3/R4 是发布就绪的关键真机/浏览器验收;R5 是运维阻塞项,可与 R2–R4 并行(需外部凭据)。
 3. **P1(R6–R9)**:打包与发布;R6/R7 可并行,R8/R9 需发布候选就绪。
 4. **P2(R10–R11)**:互操作与回归;需外部宿主/凭据。
-5. **每项验收**:① 达阈值变更过 `scripts/check-review-gate.py` 双审核(kimi-k3 + glm-5.3 @max);② 有测试/证据;③ 落 `docs/` 文档。
+5. **数据可靠性(R12)**:可与 P1 并行;单 provider 拓扑即可执行索引重建(端点无 ≥2 副本前置),≥2 副本是网盘数据冗余的持久性假设而非端点功能前提。
+6. **每项验收**:① 达阈值变更过 `scripts/check-review-gate.py` 双审核(kimi-k3 + glm-5.3 @max);② 有测试/证据;③ 落 `docs/` 文档。
 
-> 说明:R1–R5 共 5 项为**发布就绪/高优先**;R6–R9 为打包发布;R10–R11 为互操作/回归。所有"未通过/部分"判定以本仓库源码与门禁为准,执行前请再核对。
+> 说明:R1–R5 共 5 项为**发布就绪/高优先**;R6–R9 为打包发布;R10–R11 为互操作/回归;R12 为**数据可靠性**(网盘对象从冗余副本就地重建,不依赖数据备份,SQLite 目录小可备份)。所有"未通过/部分"判定以本仓库源码与门禁为准,执行前请再核对。
 
 ---
 

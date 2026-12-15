@@ -687,7 +687,8 @@ impl UnicomBlobAdapter {
             Err(error) if self.should_auto_refresh(&error) => {
                 match self.refresh_access_token().await {
                     Ok(Some(_)) => {
-                        self.dispatch_json_once(style, operation, dispatcher_body).await
+                        self.dispatch_json_once(style, operation, dispatcher_body)
+                            .await
                     }
                     Ok(None) => Err(error),
                     Err(refresh_error) => Err(BlobError::Upstream(format!(
@@ -887,7 +888,9 @@ impl UnicomBlobAdapter {
         let Some(code) = extract_rsp_code(error) else {
             return false;
         };
-        self.refreshable_codes().iter().any(|candidate| candidate == &code)
+        self.refreshable_codes()
+            .iter()
+            .any(|candidate| candidate == &code)
     }
 
     /// Performs the api-user AppRefreshToken call, installs the rotated pair in
@@ -960,11 +963,7 @@ impl UnicomBlobAdapter {
     /// survives a gateway restart. Inline/env sources are left untouched.
     /// Delegates to the shared `blob_core::persist_token_pair`.
     fn persist_refreshed_tokens(&self, pair: &TokenPair) -> Result<(), BlobError> {
-        blob_core::persist_token_pair(
-            &self.config.token_source,
-            &self.config.refresh_token,
-            pair,
-        )
+        blob_core::persist_token_pair(&self.config.token_source, &self.config.refresh_token, pair)
     }
 
     async fn probe_auth(&self) -> Result<AuthProbeResult, BlobError> {
@@ -1960,6 +1959,32 @@ impl UnicomBlobAdapter {
 impl BlobBackend for UnicomBlobAdapter {
     fn name(&self) -> &'static str {
         "unicom-cloud-drive"
+    }
+
+    fn user_visible_object_key(
+        &self,
+        container: &str,
+        provider_key: &str,
+    ) -> Result<String, BlobError> {
+        let provider_key = normalize_object_key(provider_key);
+        if provider_key.is_empty() {
+            return Err(BlobError::NotFound("object key is empty".to_string()));
+        }
+        let Some(managed_root) = self.managed_container_root(container)? else {
+            return Err(BlobError::Configuration(
+                "managed container root is not configured".to_string(),
+            ));
+        };
+        let prefix = format!("{}/", managed_root);
+        provider_key
+            .strip_prefix(&prefix)
+            .map(|key| key.to_string())
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                BlobError::Upstream(format!(
+                    "object key {provider_key:?} is not under managed root {prefix:?}"
+                ))
+            })
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -3043,11 +3068,7 @@ fn extract_rsp_code(error: &BlobError) -> Option<String> {
     let index = message.find(marker)?;
     let rest = &message[index + marker.len()..];
     let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if code.is_empty() {
-        None
-    } else {
-        Some(code)
-    }
+    if code.is_empty() { None } else { Some(code) }
 }
 
 fn extract_user_identifiers(value: &Value) -> (Option<String>, Option<String>) {
@@ -4169,6 +4190,50 @@ mod tests {
             ..mock_unicom_adapter(base_url, token).config
         })
         .expect("unicom test adapter should build")
+    }
+
+    #[test]
+    fn user_visible_object_key_strips_managed_prefix() {
+        let adapter = mock_unicom_adapter_with_root_prefix("http://x", "t", "ccbg-managed");
+        let managed = format!("ccbg-managed/{UNICOM_ROOT_CONTAINER}/folder/file.txt");
+        assert_eq!(
+            adapter
+                .user_visible_object_key(UNICOM_ROOT_CONTAINER, &managed)
+                .expect("stripped key"),
+            "folder/file.txt"
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_outside_managed_root() {
+        let adapter = mock_unicom_adapter_with_root_prefix("http://x", "t", "ccbg-managed");
+        let foreign = format!("foreign-root/{UNICOM_ROOT_CONTAINER}/folder/file.txt");
+        assert!(
+            adapter
+                .user_visible_object_key(UNICOM_ROOT_CONTAINER, &foreign)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_empty_key() {
+        let adapter = mock_unicom_adapter_with_root_prefix("http://x", "t", "ccbg-managed");
+        assert!(
+            adapter
+                .user_visible_object_key(UNICOM_ROOT_CONTAINER, "")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn user_visible_object_key_rejects_empty_strip_result() {
+        let adapter = mock_unicom_adapter_with_root_prefix("http://x", "t", "ccbg-managed");
+        let folder_marker = format!("ccbg-managed/{UNICOM_ROOT_CONTAINER}/");
+        assert!(
+            adapter
+                .user_visible_object_key(UNICOM_ROOT_CONTAINER, &folder_marker)
+                .is_err()
+        );
     }
 
     fn sample_entries() -> BTreeMap<String, Vec<Value>> {
@@ -5678,9 +5743,8 @@ mod tests {
 
     #[test]
     fn extract_rsp_code_parses_upstream_code() {
-        let refreshable = BlobError::Upstream(
-            "QueryAllFiles returned RSP_CODE=9999 (token expired)".to_string(),
-        );
+        let refreshable =
+            BlobError::Upstream("QueryAllFiles returned RSP_CODE=9999 (token expired)".to_string());
         assert_eq!(extract_rsp_code(&refreshable).as_deref(), Some("9999"));
 
         let other = BlobError::Upstream("network unreachable".to_string());

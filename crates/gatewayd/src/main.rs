@@ -8450,6 +8450,7 @@ async fn spawn_admin_services(state: AppState) -> Result<()> {
             "/api/object-reconcile/execute",
             post(execute_object_reconcile),
         )
+        .route("/api/metadata-rebuild", post(metadata_rebuild_handler))
         .route(
             "/api/object-placement/delete-stale",
             post(delete_stale_object_placement),
@@ -27281,6 +27282,766 @@ async fn execute_historical_object_rewrite(
     })
 }
 
+/// 索引就地重建的单个逻辑对象条目（preview / 报告用）。
+#[derive(Debug)]
+struct MetadataRebuildEntry {
+    bucket: String,
+    key: String,
+    home_provider: ProviderId,
+    replica_providers: Vec<ProviderId>,
+    encrypted: bool,
+    encryption_profile_id: Option<String>,
+    algorithm: Option<String>,
+    key_id: Option<String>,
+    chunk_plaintext_bytes: Option<u64>,
+    plaintext_size: u64,
+    stored_size: u64,
+    logical_content_type: Option<String>,
+    etag: Option<String>,
+}
+
+/// 重建错误样本上限（超出仅计数，不存样本，保证内存有界）。
+const MAX_REBUILD_ERROR_SAMPLES: usize = 100;
+
+/// 单 bucket 发现**记录**上限：`discovered_bucket` 的累计规模（`DiscoveredProviderObject`
+/// 记录数，含跨 provider 副本，约 250–400 B/记录，`limit` 只约束写出的条目、不约束它）
+/// 是重建的内存主项。超限整次失败（不得静默截断：截断会破坏 preview→execute 一致）。
+/// 数值按 `docs/resource-budget.md` OpenWrt-lite 128 MiB RAM 下限核算：
+/// 50_000 × 400 B ≈ 20 MiB，加 base_rss 9 MiB + SQLite 写库余量仍在预算内。
+/// 注意按记录而非逻辑 key 计数：k 个 provider 各持一份的 bucket，记录数 ≈ k × 逻辑 key 数。
+const MAX_REBUILD_DISCOVERED_RECORDS_PER_BUCKET: usize = 50_000;
+
+#[derive(Debug, Default)]
+struct MetadataRebuildReport {
+    scanned_objects: u64,
+    indexed_objects: u64,
+    entries: Vec<MetadataRebuildEntry>,
+    errors: Vec<String>,
+    /// 失败对象总数（含未入样本的部分；审计 `failed` 用此而非样本数）。
+    error_count: u64,
+    /// 加密对象但其 profile 未配置密钥源（重建行不可解密）。
+    missing_profile_count: u64,
+    /// 达到 `limit` 后提前截断（不再枚举后续对象）。
+    truncated: bool,
+    /// `errors` 因达到固定样本上限而被截断。
+    errors_truncated: bool,
+}
+
+/// 网盘枚举到某逻辑对象的发现记录（provider + 网盘元数据 + 加密头）。
+struct DiscoveredProviderObject {
+    provider: ProviderId,
+    info: blob_core::ObjectInfo,
+    encrypted_meta: Option<object_crypto::EncryptedObjectMetadata>,
+}
+
+/// 重建模式：`Preview` 只扫描不写库；`Execute` 执行写入。
+/// 用两值枚举而非 `bool`，避免调用点裸 `true` 与公共 API `dry_run` 极性相反的误读。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataRebuildMode {
+    Preview,
+    Execute,
+}
+
+/// 从网盘对象重建 SQLite 索引（R12）。
+///
+/// 遍历 `backends`（provider × bucket 的托管根），枚举网盘对象，逐对象读
+/// 加密头（早停，不下载全文），按逻辑 `bucket/key` 归并，然后写入
+/// `object_placements` / `logical_objects` / `object_protection_plans`。
+///
+/// 语义边界（近似，明示）：
+/// - home placement 启发：`primary_provider` 优先，否则首次发现 provider。
+/// - 副本：其余发现 provider 进入 `sync_targets` / `fallback_read_order`。
+/// - `etag` 取网盘对象 etag（非逻辑 etag）。
+/// - 未加密按"无 CCBGENC1 头"判定（magic 完整但头截断 → 损坏跳过+计数，不误判为明文）。
+/// - `key_source_kind/ref` 由 `resolve_key_source(profile_id)` 回填（配置缺失→None）。
+async fn rebuild_metadata_index(
+    metadata_store: &MetadataStore,
+    backends: &[(ProviderId, DynBackend)],
+    buckets: &[String],
+    limit: Option<usize>,
+    primary_provider: Option<&ProviderId>,
+    resolve_key_source: &(dyn Fn(&str) -> Option<(String, String)> + Send + Sync),
+    mode: MetadataRebuildMode,
+) -> Result<MetadataRebuildReport, blob_core::BlobError> {
+    let mut report = MetadataRebuildReport::default();
+    let now_unix_ms = current_unix_ms();
+
+    'buckets: for bucket in buckets {
+        // 达 limit 后不再枚举后续 bucket：避免 indexed==limit 恰在上一桶末达到
+        // 时仍枚举一整个额外桶（浪费网盘 I/O，且与"后续 bucket 未枚举"矛盾）。
+        if limit.is_some_and(|limit| report.indexed_objects >= limit as u64) {
+            report.truncated = true;
+            break;
+        }
+        // bucket 主序流式：单 bucket 归并全部 provider 后写库再释放，
+        // 内存上界 = 单 bucket 发现记录数（跨 provider 副本），而非全网盘对象数。
+        let mut discovered_bucket: BTreeMap<String, Vec<DiscoveredProviderObject>> =
+            BTreeMap::new();
+        let mut discovered_records = 0usize;
+        for (provider, backend) in backends {
+            let objects = match backend
+                .list_objects(blob_core::ListObjectsRequest {
+                    container: Some(bucket.clone()),
+                    prefix: None,
+                    // 上限 + 1：四个 provider 的返回列表均 ≤ limit——telecom/unicom/mobile
+                    // 在插入循环内增量裁剪（trim_objects_to_limit，内部结构恒 ≤ limit），
+                    // onedrive 返回处 truncate(limit)（其内部枚举不受此约束，属既有行为，
+                    // 见 §7/延后项），stub 走 blob-core 默认 .take(limit)。故单 provider
+                    // 返回列表本身有界，引擎不会物化超限发现集（见下增量 bail）；"不物化"
+                    // 指引擎侧发现集，不含 onedrive 的 provider 内部枚举。
+                    limit: Some(MAX_REBUILD_DISCOVERED_RECORDS_PER_BUCKET + 1),
+                })
+                .await
+            {
+                Ok(objects) => objects,
+                Err(error) => {
+                    push_rebuild_error(
+                        &mut report,
+                        format!("{}/{}: list failed: {error}", provider.as_str(), bucket),
+                    );
+                    continue;
+                }
+            };
+            for info in objects {
+                report.scanned_objects += 1;
+                let logical_key = match backend.user_visible_object_key(bucket, &info.key) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        push_rebuild_error(
+                            &mut report,
+                            format!("{}/{}: strip failed: {error}", provider.as_str(), info.key),
+                        );
+                        continue;
+                    }
+                };
+                let payload = match backend.get_object(bucket, &info.key).await {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        push_rebuild_error(
+                            &mut report,
+                            format!(
+                                "{}/{}: read header failed: {error}",
+                                provider.as_str(),
+                                info.key
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                let encrypted_meta = match object_crypto::try_read_encrypted_object_metadata(
+                    payload.body.into_stream(),
+                )
+                .await
+                {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        push_rebuild_error(
+                            &mut report,
+                            format!(
+                                "{}/{}: header parse failed: {error}",
+                                provider.as_str(),
+                                info.key
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                discovered_records += 1;
+                if discovered_records > MAX_REBUILD_DISCOVERED_RECORDS_PER_BUCKET {
+                    // discovered_records 是下限（命中即停）：真实记录数只会更多。
+                    // 单个超限 bucket 无法通过"分批"缓解——bucket 不可再拆，故只给
+                    // 唯一的补救：提高常量并重新部署（§7）。
+                    return Err(BlobError::Configuration(format!(
+                        "bucket '{bucket}' holds at least {discovered_records} records \
+                         (replicas included), above the rebuild bound \
+                         {MAX_REBUILD_DISCOVERED_RECORDS_PER_BUCKET} \
+                         (MAX_REBUILD_DISCOVERED_RECORDS_PER_BUCKET); raise the constant and \
+                         redeploy — splitting buckets cannot shrink one bucket's discovery set"
+                    )));
+                }
+                discovered_bucket
+                    .entry(logical_key)
+                    .or_default()
+                    .push(DiscoveredProviderObject {
+                        provider: *provider,
+                        info,
+                        encrypted_meta,
+                    });
+            }
+        }
+
+        for (key, objects) in &discovered_bucket {
+            if limit.is_some_and(|limit| report.indexed_objects >= limit as u64) {
+                report.truncated = true;
+                break 'buckets;
+            }
+            let home_object = select_rebuild_home_provider(objects, primary_provider);
+            let home = home_object.provider;
+            let meta = &home_object.encrypted_meta;
+            let key_source = meta
+                .as_ref()
+                .and_then(|meta| resolve_key_source(&meta.profile_id));
+            if meta.is_some() && key_source.is_none() {
+                // 加密对象但其 profile 无密钥源：重建行不可解密，计数并留痕。
+                report.missing_profile_count += 1;
+            }
+            let plaintext_size = meta
+                .as_ref()
+                .map(|meta| meta.plaintext_size)
+                .unwrap_or(home_object.info.size);
+            let stored_size = meta
+                .as_ref()
+                .map(|meta| meta.stored_size)
+                .unwrap_or(home_object.info.size);
+            // 加密对象：逻辑类型只取信封头字段（写路径存 None 时不回落 provider
+            // 类型——provider 存的是密文占位符 application/vnd.ccbg.encrypted，
+            // 永非逻辑类型）。明文对象：provider 类型即逻辑类型。
+            let logical_content_type = if meta.is_some() {
+                meta.as_ref()
+                    .and_then(|meta| meta.logical_content_type.clone())
+            } else {
+                home_object.info.content_type.clone()
+            };
+            // list_objects 同 key 重复（分页重叠/并发写）时保序去重副本 provider，
+            // 避免 sync_targets/fallback_read_order 出现 "mobile,mobile"。
+            let mut seen_replica = HashSet::new();
+            let replica_providers: Vec<ProviderId> = objects
+                .iter()
+                .map(|object| object.provider)
+                .filter(|provider| *provider != home && seen_replica.insert(*provider))
+                .collect();
+
+            if mode == MetadataRebuildMode::Execute {
+                // 存储故障（磁盘满/DB 错误）包装为 Configuration：BlobError 无独立存储
+                // 变体，此处注明语义（非配置错误）——审计/日志按错误计数（设计文档 §7）。
+                metadata_store
+                    .upsert_object_placement(home.as_str(), bucket, key, now_unix_ms)
+                    .map_err(|error| {
+                        blob_core::BlobError::Configuration(format!(
+                            "placement upsert failed: {error}"
+                        ))
+                    })?;
+                metadata_store
+                    .upsert_logical_object(&LogicalObjectRecord {
+                        bucket: bucket.clone(),
+                        key: key.clone(),
+                        etag: home_object.info.etag.clone(),
+                        application_id: None,
+                        encrypted: meta.is_some(),
+                        encryption_profile_id: meta.as_ref().map(|meta| meta.profile_id.clone()),
+                        algorithm: meta
+                            .as_ref()
+                            .map(|meta| meta.algorithm.as_str().to_string()),
+                        key_id: meta.as_ref().map(|meta| meta.key_id.clone()),
+                        key_source_kind: key_source.as_ref().map(|(kind, _)| kind.clone()),
+                        key_source_ref: key_source.as_ref().map(|(_, reference)| reference.clone()),
+                        chunk_plaintext_bytes: meta.as_ref().map(|meta| meta.chunk_plaintext_bytes),
+                        plaintext_size,
+                        stored_size,
+                        logical_content_type: logical_content_type.clone(),
+                        updated_at_unix_ms: now_unix_ms,
+                    })
+                    .map_err(|error| {
+                        blob_core::BlobError::Configuration(format!(
+                            "logical upsert failed: {error}"
+                        ))
+                    })?;
+
+                metadata_store
+                    .upsert_object_protection_plan(&ObjectProtectionPlanRecord {
+                        bucket: bucket.clone(),
+                        key: key.clone(),
+                        sync_targets_csv: csv_from_provider_ids(&replica_providers),
+                        fallback_read_order_csv: csv_from_provider_ids(&replica_providers),
+                        updated_at_unix_ms: now_unix_ms,
+                    })
+                    .map_err(|error| {
+                        blob_core::BlobError::Configuration(format!("plan upsert failed: {error}"))
+                    })?;
+            }
+
+            report.entries.push(MetadataRebuildEntry {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                home_provider: home,
+                replica_providers: replica_providers.clone(),
+                encrypted: meta.is_some(),
+                encryption_profile_id: meta.as_ref().map(|meta| meta.profile_id.clone()),
+                algorithm: meta
+                    .as_ref()
+                    .map(|meta| meta.algorithm.as_str().to_string()),
+                key_id: meta.as_ref().map(|meta| meta.key_id.clone()),
+                chunk_plaintext_bytes: meta.as_ref().map(|meta| meta.chunk_plaintext_bytes),
+                plaintext_size,
+                stored_size,
+                logical_content_type: logical_content_type.clone(),
+                etag: home_object.info.etag.clone(),
+            });
+            report.indexed_objects += 1;
+        }
+    }
+
+    Ok(report)
+}
+
+/// 元数据索引重建请求（`POST /api/metadata-rebuild`）。
+#[derive(Deserialize)]
+struct MetadataRebuildRequest {
+    /// 显式限定重建的桶；为空则使用控制面选中的桶（`onedrive_policy.selected_buckets`）。
+    #[serde(default)]
+    buckets: Vec<String>,
+    /// 最多索引对象数（限流预览/执行）；默认 `Some(10_000)`（内存有界）。
+    #[serde(default = "metadata_rebuild_default_limit")]
+    limit: Option<usize>,
+    /// 预览模式（默认 `true`）：只扫描不写库。设为 `false` 执行写入。
+    #[serde(default = "metadata_rebuild_default_dry_run")]
+    dry_run: bool,
+    /// 执行写入前备份元数据库的归档密码；缺失则跳过备份（重建为幂等 upsert）。
+    #[serde(default)]
+    backup_password: Option<String>,
+    /// 审计操作者（可空）。
+    #[serde(default)]
+    operator: Option<String>,
+    /// 审计工单（可空）。
+    #[serde(default)]
+    ticket: Option<String>,
+    /// 审计备注（可空）。
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+impl std::fmt::Debug for MetadataRebuildRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 手写 Debug：脱敏 `backup_password`，避免中间件调试日志泄漏归档口令。
+        formatter
+            .debug_struct("MetadataRebuildRequest")
+            .field("buckets", &self.buckets)
+            .field("limit", &self.limit)
+            .field("dry_run", &self.dry_run)
+            .field(
+                "backup_password",
+                &self.backup_password.as_ref().map(|_| "***"),
+            )
+            .field("operator", &self.operator)
+            .field("ticket", &self.ticket)
+            .field("notes", &self.notes)
+            .finish()
+    }
+}
+
+fn metadata_rebuild_default_dry_run() -> bool {
+    true
+}
+
+fn metadata_rebuild_default_limit() -> Option<usize> {
+    Some(10_000)
+}
+
+/// 元数据索引重建响应。
+#[derive(Debug, Serialize)]
+struct MetadataRebuildResponse {
+    dry_run: bool,
+    backup_status: String,
+    scanned_objects: u64,
+    indexed_objects: u64,
+    errors: Vec<String>,
+    /// 失败对象总数（含未入样本部分）。
+    error_count: u64,
+    /// 加密对象但其 profile 未配置密钥源（重建行不可解密）。
+    missing_profile_count: u64,
+    truncated: bool,
+    errors_truncated: bool,
+    entries: Vec<MetadataRebuildEntryDto>,
+}
+
+#[derive(Debug, Serialize)]
+struct MetadataRebuildEntryDto {
+    bucket: String,
+    key: String,
+    home_provider: String,
+    replica_providers: Vec<String>,
+    encrypted: bool,
+    encryption_profile_id: Option<String>,
+    algorithm: Option<String>,
+    key_id: Option<String>,
+    chunk_plaintext_bytes: Option<u64>,
+    plaintext_size: u64,
+    stored_size: u64,
+    logical_content_type: Option<String>,
+    etag: Option<String>,
+}
+
+/// 元数据索引就地重建端点：从网盘对象重建 SQLite 索引（R12）。
+///
+/// `dry_run=true`（默认）只扫描不写库；`dry_run=false` 执行写入（可选先备份）。
+async fn metadata_rebuild_handler(
+    State(state): State<AppState>,
+    Json(request): Json<MetadataRebuildRequest>,
+) -> Result<Json<MetadataRebuildResponse>, ApiError> {
+    if request.dry_run {
+        metadata_rebuild_unlocked(&state, request).await
+    } else {
+        with_object_mutation_lock(&state, metadata_rebuild_unlocked(&state, request)).await
+    }
+}
+
+/// 重建半写恢复提示：跑前备份是否曾执行决定恢复路径（与审计 `message`/`consistency_note` 共用，防漂移）。
+/// `skipped-*` 前缀约定与 `metadata_rebuild_backup_reference_suffix` 一致（§7 保留命名空间）；
+/// 键控前缀而非逐个字面量，未来新增 `skipped-*` 哨兵不会让两个 helper 判定分歧。
+fn metadata_rebuild_partial_write_suffix(backup_status: &str) -> &'static str {
+    if backup_status.starts_with("skipped-") {
+        "；本次未做跑前备份"
+    } else {
+        // 备份引用（metadata_rebuild_backup_reference_suffix）已写明"跑前备份归档 …"，
+        // 这里只说"从备份恢复"，避免同一条审计消息里"跑前备份"出现两次。
+        "或从备份恢复"
+    }
+}
+
+/// 成功审计的跑前备份落点。审计（而非瞬时 HTTP 响应）是恢复步骤的持久记录，故把归档
+/// 路径写入审计 message；`skipped-*` 表示未产出归档，不加。
+fn metadata_rebuild_backup_reference_suffix(backup_status: &str) -> String {
+    if backup_status.starts_with("skipped-") {
+        String::new()
+    } else {
+        format!("，跑前备份归档 {backup_status}")
+    }
+}
+
+/// 审计 `consistency_note`（英文，与 `object_batch` 兄弟审计的英文 note 约定一致——kimi v13 Q1 已确认）。
+/// 与 `metadata_rebuild_partial_write_suffix` 同以 `skipped-*` 前缀键控，防 helper 判定分歧。
+fn metadata_rebuild_partial_write_note(backup_status: &str) -> String {
+    if backup_status.starts_with("skipped-") {
+        "possibly partially written; no pre-run backup was taken".to_string()
+    } else {
+        format!(
+            "possibly partially written; an idempotent re-run converges, or restore from the \
+             pre-run backup archive: {backup_status}"
+        )
+    }
+}
+
+async fn metadata_rebuild_unlocked(
+    state: &AppState,
+    request: MetadataRebuildRequest,
+) -> Result<Json<MetadataRebuildResponse>, ApiError> {
+    let topology = runtime_topology(state);
+    let primary_provider = Some(topology.primary_provider);
+    let backends: Vec<(ProviderId, DynBackend)> = backends_snapshot(state)
+        .into_iter()
+        .map(|configured| (configured.provider, configured.backend))
+        .collect();
+    let buckets = if request.buckets.is_empty() {
+        control_plane_snapshot(state)
+            .onedrive_policy
+            .selected_buckets
+    } else {
+        request.buckets
+    };
+    // 无 bucket 可选（请求未给且控制面未配置）→ 400，避免空成功报告。
+    if buckets.is_empty() {
+        return Err(BlobError::Configuration(
+            "no buckets selected for metadata rebuild".to_string(),
+        )
+        .into());
+    }
+    // 显式重复 bucket（或配置与请求重名）会双扫双计——保持首次出现顺序去重。
+    let mut seen_buckets = HashSet::new();
+    let buckets: Vec<String> = buckets
+        .into_iter()
+        .filter(|bucket| seen_buckets.insert(bucket.clone()))
+        .collect();
+    // 无 provider 配置时枚举不出任何对象，同样会空成功报告——与空 bucket 对称守卫。
+    if backends.is_empty() {
+        return Err(BlobError::Configuration(
+            "no providers configured for metadata rebuild".to_string(),
+        )
+        .into());
+    }
+    // limit < 1 退化（truncated=true 且不扫描）→ 400。
+    if request.limit.is_some_and(|limit| limit == 0) {
+        return Err(
+            BlobError::Configuration("metadata rebuild limit must be >= 1".to_string()).into(),
+        );
+    }
+    let mode = if request.dry_run {
+        MetadataRebuildMode::Preview
+    } else {
+        MetadataRebuildMode::Execute
+    };
+    let mut backup_status = "skipped-preview".to_string();
+    if mode == MetadataRebuildMode::Execute {
+        if let Some(password) = &request.backup_password {
+            backup_status = match backup_metadata_database(state, password).await {
+                Ok(path) => path,
+                Err(error) => {
+                    // 备份失败（如备份目录不可写/归档器错误）也须落审计——变更性
+                    // 控制面操作失败不可无痕（与引擎级失败分支一致）。
+                    let operator = request.operator.clone();
+                    record_object_action_history(
+                        state,
+                        ObjectActionHistoryEntryPayload {
+                            executed_at_unix_ms: current_unix_ms(),
+                            primary_provider: topology.primary_provider.as_str().to_string(),
+                            action: "metadata-rebuild".to_string(),
+                            description: format!("metadata rebuild backup failed: {error}"),
+                            outcome: "failed".to_string(),
+                            message: format!(
+                                "网盘索引就地重建失败：备份未完成（{error}），重建未开始"
+                            ),
+                            operator: sanitize_optional_text(operator.clone()),
+                            ticket: sanitize_optional_text(request.ticket),
+                            notes: sanitize_optional_text(request.notes),
+                            warnings: Vec::new(),
+                            references: Vec::new(),
+                            authenticated_principal: String::new(),
+                            operator_label: sanitize_optional_text(operator),
+                            batch: false,
+                            requested: 0,
+                            completed: 0,
+                            already_missing: 0,
+                            no_op: 0,
+                            failed: 0,
+                            stale_conflict: 0,
+                            not_started: 0,
+                            non_atomic_warning: false,
+                            consistency_note: String::new(),
+                            items: Vec::new(),
+                        },
+                    );
+                    return Err(BlobError::Configuration(format!(
+                        "rebuild backup failed: {error}"
+                    ))
+                    .into());
+                }
+            };
+        } else {
+            backup_status = "skipped-no-password".to_string();
+        }
+    }
+    let encryption_profiles = current_encryption_profiles(state);
+    let resolve_key_source = |profile_id: &str| -> Option<(String, String)> {
+        encryption_profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .map(|profile| {
+                (
+                    profile.key_source_kind.as_str().to_string(),
+                    profile.key_source_ref.clone(),
+                )
+            })
+    };
+    let report = match rebuild_metadata_index(
+        &state.metadata_store,
+        &backends,
+        &buckets,
+        request.limit,
+        primary_provider.as_ref(),
+        &resolve_key_source,
+        mode,
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            // Execute 模式：引擎级失败（如 upsert 错误）也须落审计——变更性控制面
+            // 操作失败不可无痕；半写状态由幂等重跑/跑前备份恢复（设计文档 §7）。
+            if mode == MetadataRebuildMode::Execute {
+                let operator = request.operator.clone();
+                record_object_action_history(
+                    state,
+                    ObjectActionHistoryEntryPayload {
+                        executed_at_unix_ms: current_unix_ms(),
+                        primary_provider: topology.primary_provider.as_str().to_string(),
+                        action: "metadata-rebuild".to_string(),
+                        description: format!("metadata rebuild failed before completion: {error}"),
+                        outcome: "failed".to_string(),
+                        message: format!(
+                            "网盘索引就地重建失败：{error}（可能已部分写入；幂等重跑收敛{}{}）",
+                            metadata_rebuild_partial_write_suffix(&backup_status),
+                            metadata_rebuild_backup_reference_suffix(&backup_status)
+                        ),
+                        operator: sanitize_optional_text(operator.clone()),
+                        ticket: sanitize_optional_text(request.ticket),
+                        notes: sanitize_optional_text(request.notes),
+                        warnings: Vec::new(),
+                        references: Vec::new(),
+                        authenticated_principal: String::new(),
+                        operator_label: sanitize_optional_text(operator),
+                        batch: false,
+                        requested: 0,
+                        completed: 0,
+                        already_missing: 0,
+                        no_op: 0,
+                        failed: 0,
+                        stale_conflict: 0,
+                        not_started: 0,
+                        non_atomic_warning: false,
+                        consistency_note: metadata_rebuild_partial_write_note(&backup_status),
+                        items: Vec::new(),
+                    },
+                );
+            }
+            return Err(
+                BlobError::Configuration(format!("metadata rebuild failed: {error}")).into(),
+            );
+        }
+    };
+    if mode == MetadataRebuildMode::Execute {
+        let operator = request.operator.clone();
+        record_object_action_history(
+            state,
+            ObjectActionHistoryEntryPayload {
+                executed_at_unix_ms: current_unix_ms(),
+                primary_provider: topology.primary_provider.as_str().to_string(),
+                action: "metadata-rebuild".to_string(),
+                description: format!(
+                    "metadata rebuild scanned {} object(s), indexed {}, failed {}",
+                    report.scanned_objects, report.indexed_objects, report.error_count
+                ),
+                outcome: if report.error_count == 0 {
+                    "success"
+                } else {
+                    "failed"
+                }
+                .to_string(),
+                message: format!(
+                    "网盘索引就地重建完成：扫描 {} 个对象，索引 {} 个，失败 {} 个{}{}。",
+                    report.scanned_objects,
+                    report.indexed_objects,
+                    report.error_count,
+                    if report.missing_profile_count > 0 {
+                        format!("，其中 {} 个缺失密钥源", report.missing_profile_count)
+                    } else {
+                        String::new()
+                    },
+                    metadata_rebuild_backup_reference_suffix(&backup_status)
+                ),
+                operator: sanitize_optional_text(operator.clone()),
+                ticket: sanitize_optional_text(request.ticket),
+                notes: sanitize_optional_text(request.notes),
+                warnings: {
+                    let mut rebuild_warnings = Vec::new();
+                    if report.truncated {
+                        rebuild_warnings.push("索引重建已达 limit 上限，结果被截断".to_string());
+                    }
+                    if report.errors_truncated {
+                        rebuild_warnings.push("错误样本达到上限被截断".to_string());
+                    }
+                    rebuild_warnings
+                },
+                references: Vec::new(),
+                authenticated_principal: String::new(),
+                operator_label: sanitize_optional_text(operator),
+                batch: false,
+                requested: report.indexed_objects as usize,
+                completed: report.indexed_objects as usize,
+                already_missing: 0,
+                no_op: 0,
+                failed: report.error_count as usize,
+                stale_conflict: 0,
+                not_started: 0,
+                non_atomic_warning: false,
+                consistency_note: String::new(),
+                items: Vec::new(),
+            },
+        );
+    }
+    Ok(Json(MetadataRebuildResponse {
+        dry_run: mode == MetadataRebuildMode::Preview,
+        backup_status,
+        scanned_objects: report.scanned_objects,
+        indexed_objects: report.indexed_objects,
+        errors: report.errors,
+        error_count: report.error_count,
+        missing_profile_count: report.missing_profile_count,
+        truncated: report.truncated,
+        errors_truncated: report.errors_truncated,
+        entries: report
+            .entries
+            .into_iter()
+            .map(|entry| MetadataRebuildEntryDto {
+                bucket: entry.bucket,
+                key: entry.key,
+                home_provider: entry.home_provider.as_str().to_string(),
+                replica_providers: entry
+                    .replica_providers
+                    .iter()
+                    .map(|provider| provider.as_str().to_string())
+                    .collect(),
+                encrypted: entry.encrypted,
+                encryption_profile_id: entry.encryption_profile_id,
+                algorithm: entry.algorithm,
+                key_id: entry.key_id,
+                chunk_plaintext_bytes: entry.chunk_plaintext_bytes,
+                plaintext_size: entry.plaintext_size,
+                stored_size: entry.stored_size,
+                logical_content_type: entry.logical_content_type,
+                etag: entry.etag,
+            })
+            .collect(),
+    }))
+}
+
+/// 执行写入前备份元数据库（逻辑导出归档），写入持久备份目录，返回归档路径。
+async fn backup_metadata_database(state: &AppState, password: &str) -> Result<String, BlobError> {
+    let instance_id = resolve_gateway_instance_id(
+        &state.config.instance_id_file,
+        &state.config.control_plane_file,
+    )
+    .map_err(|error| BlobError::Configuration(error.to_string()))?;
+    let filename = gateway_backup_filename(&instance_id, current_unix_ms());
+    let local_directory = control_plane_snapshot(state)
+        .gateway_backup_policy
+        .local_directory;
+    let backup_dir = if local_directory.is_empty() {
+        // 复用网关备份默认路径（`{控制面文件父目录}/gateway-backups`），保证单一默认值。
+        std::path::PathBuf::from(default_gateway_backup_local_directory(&state.config))
+    } else {
+        std::path::PathBuf::from(local_directory)
+    };
+    let archive_path = backup_dir.join(&filename);
+    let archive_path_string = archive_path.to_string_lossy().to_string();
+    let state_for_backup = state.clone();
+    let password_for_backup = password.to_string();
+    let archive_path_for_backup = archive_path.clone();
+    let backup_dir_for_task = backup_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&backup_dir_for_task).map_err(|error| {
+            BlobError::Configuration(format!("create backup directory failed: {error}"))
+        })?;
+        build_gateway_backup_archive_file(
+            &state_for_backup,
+            &archive_path_for_backup,
+            &password_for_backup,
+        )
+    })
+    .await
+    .map_err(|error| BlobError::Configuration(format!("backup task join failed: {error}")))??;
+    Ok(archive_path_string)
+}
+
+/// 记录重建错误（计数总量 + 样本上限，内存有界）。
+fn push_rebuild_error(report: &mut MetadataRebuildReport, message: String) {
+    report.error_count += 1;
+    if report.errors.len() < MAX_REBUILD_ERROR_SAMPLES {
+        report.errors.push(message);
+    } else {
+        report.errors_truncated = true;
+    }
+}
+
+/// 选择重建 home provider：`primary_provider` 优先，否则首次发现 provider。
+fn select_rebuild_home_provider<'a>(
+    objects: &'a [DiscoveredProviderObject],
+    primary_provider: Option<&ProviderId>,
+) -> &'a DiscoveredProviderObject {
+    primary_provider
+        .and_then(|primary| objects.iter().find(|object| object.provider == *primary))
+        .or_else(|| objects.first())
+        .expect("discovered objects must not be empty")
+}
+
 #[derive(Debug, Clone)]
 struct DesiredObjectReconcilePlan {
     desired_home_provider: ProviderId,
@@ -29230,9 +29991,14 @@ fn resolve_token_source(prefix: &str) -> TokenSource {
 
 /// Like `resolve_token_source` but returns `None` when neither an inline
 /// override token nor `{prefix}_TOKEN_FILE` / `{prefix}_TOKEN` is configured.
-fn resolve_optional_token_source(prefix: &str, override_token: &Option<String>) -> Option<TokenSource> {
+fn resolve_optional_token_source(
+    prefix: &str,
+    override_token: &Option<String>,
+) -> Option<TokenSource> {
     if let Some(token) = override_token {
-        return Some(TokenSource::Static { bearer: token.clone() });
+        return Some(TokenSource::Static {
+            bearer: token.clone(),
+        });
     }
 
     let file_key = format!("{prefix}_TOKEN_FILE");
@@ -42444,6 +43210,40 @@ mod tests {
             .credential_generation;
         let mut backends = state.backends.lock().expect("backend registry should lock");
         replace_backend_in_registry(&mut backends, provider, backend, generation);
+    }
+
+    /// 把除 telecom 外的全部 provider 换成一个带空 "root" 容器的 stub。
+    ///
+    /// 测试环境其余 provider（stub/unicom/mobile/onedrive）无凭据或仅有 placeholder
+    /// 容器，`list_objects("root")` 会失败（env 缺失/401/NotFound）——非端到端测试的
+    /// 关注点，却会把 `error_count` 抬高、audit `outcome` 变 "failed"，使断言随环境漂移。
+    /// 用 put+delete 造一个空 "root" 容器，令 `list_objects("root")` 确定成功返回空列表，
+    /// 测试在任意环境确定性通过。
+    async fn stub_empty_root_containers_for_non_telecom(state: &mut AppState) {
+        let empty_root: DynBackend = Arc::new(StubBackend::new());
+        empty_root
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: ".probe".to_string(),
+                body: ObjectBody::from_bytes(Bytes::from_static(b"x")),
+                size: Some(1),
+                content_type: None,
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("probe should stage");
+        empty_root
+            .delete_object("root", ".probe")
+            .await
+            .expect("probe should delete");
+        for provider in [
+            ProviderId::Stub,
+            ProviderId::Unicom,
+            ProviderId::Mobile,
+            ProviderId::Onedrive,
+        ] {
+            replace_backend(state, provider, empty_root.clone());
+        }
     }
 
     fn install_test_managed_encryption_profiles_for_application(
@@ -67546,6 +68346,1061 @@ mod tests {
         assert_eq!(payload.entries[0].action, "skipped");
         assert_eq!(payload.entries[0].preview_status, "skipped");
         assert!(payload.entries[0].message.contains("application_id"));
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_indexes_plaintext_object_from_provider() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/notes.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::from_static(b"hello notes")),
+                size: Some(11),
+                content_type: Some("text/plain".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("plaintext object should be staged");
+
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom)],
+            &["root".to_string()],
+            None,
+            Some(&ProviderId::Telecom),
+            &|_| None,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.scanned_objects, 1);
+        assert_eq!(report.indexed_objects, 1);
+        let logical = state
+            .metadata_store
+            .logical_object("root", "docs/notes.txt")
+            .expect("logical query")
+            .expect("logical present");
+        assert!(!logical.encrypted);
+        assert_eq!(logical.plaintext_size, 11);
+        assert_eq!(logical.stored_size, 11);
+        let placement = state
+            .metadata_store
+            .object_placement("root", "docs/notes.txt")
+            .expect("placement query")
+            .expect("placement present");
+        assert_eq!(placement.provider, "telecom");
+        let plan = state
+            .metadata_store
+            .object_protection_plan("root", "docs/notes.txt")
+            .expect("plan query")
+            .expect("plan present");
+        assert_eq!(plan.sync_targets_csv, "");
+        assert_eq!(plan.fallback_read_order_csv, "");
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_merges_replicas_and_prefers_primary_home() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        let mobile: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        replace_backend(&mut state, ProviderId::Mobile, mobile.clone());
+        for backend in [&telecom, &mobile] {
+            backend
+                .put_object(PutObjectRequest {
+                    container: "root".to_string(),
+                    key: "docs/shared.txt".to_string(),
+                    body: ObjectBody::from_bytes(Bytes::from_static(b"shared")),
+                    size: Some(6),
+                    content_type: Some("text/plain".to_string()),
+                    preferred_upload_part_size_bytes: None,
+                })
+                .await
+                .expect("replica object should be staged");
+        }
+
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom), (ProviderId::Mobile, mobile)],
+            &["root".to_string()],
+            None,
+            Some(&ProviderId::Telecom),
+            &|_| None,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        assert_eq!(report.scanned_objects, 2);
+        assert_eq!(report.indexed_objects, 1);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.entries[0].home_provider, ProviderId::Telecom);
+        assert_eq!(
+            report.entries[0].replica_providers,
+            vec![ProviderId::Mobile]
+        );
+        let placement = state
+            .metadata_store
+            .object_placement("root", "docs/shared.txt")
+            .expect("placement query")
+            .expect("placement present");
+        assert_eq!(placement.provider, "telecom");
+        let plan = state
+            .metadata_store
+            .object_protection_plan("root", "docs/shared.txt")
+            .expect("plan query")
+            .expect("plan present");
+        assert_eq!(plan.sync_targets_csv, "mobile");
+        assert_eq!(plan.fallback_read_order_csv, "mobile");
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_indexes_encrypted_object_from_header() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        let upload = object_crypto::encrypt_upload(
+            ObjectBody::from_bytes(Bytes::from_static(b"secret payload")),
+            object_crypto::EncryptRequest {
+                profile_id: "profile-a".to_string(),
+                key_id: "key-1".to_string(),
+                algorithm_preference: object_crypto::AlgorithmPreference::Auto,
+                chunk_plaintext_bytes: 1024,
+                plaintext_size: 14,
+                logical_content_type: Some("text/plain".to_string()),
+            },
+            [0x42; 32],
+        )
+        .expect("encryption should initialize");
+        let encrypted_bytes = upload.body.collect().await.expect("encrypted object bytes");
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/secret.txt".to_string(),
+                body: ObjectBody::from_bytes(encrypted_bytes.clone()),
+                size: Some(encrypted_bytes.len() as u64),
+                content_type: Some("application/octet-stream".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("encrypted object should be staged");
+
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom)],
+            &["root".to_string()],
+            None,
+            Some(&ProviderId::Telecom),
+            &|_| None,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.scanned_objects, 1);
+        assert_eq!(report.indexed_objects, 1);
+        // 加密对象但 profile 未配置密钥源：计数留痕（回归断言）。
+        assert_eq!(report.missing_profile_count, 1);
+        let logical = state
+            .metadata_store
+            .logical_object("root", "docs/secret.txt")
+            .expect("logical query")
+            .expect("logical present");
+        assert!(logical.encrypted);
+        assert_eq!(logical.encryption_profile_id.as_deref(), Some("profile-a"));
+        assert_eq!(logical.key_id.as_deref(), Some("key-1"));
+        assert!(logical.algorithm.is_some());
+        assert_eq!(logical.plaintext_size, 14);
+        assert_eq!(logical.logical_content_type.as_deref(), Some("text/plain"));
+        // 配置缺失该 profile -> key_source_* = None（回归断言）。
+        assert_eq!(logical.key_source_kind, None);
+        assert_eq!(logical.key_source_ref, None);
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_resolve_key_source_positive_path_populates_kind_and_ref() {
+        // resolve_key_source 正向：profile 解析成功时 key_source_kind/ref 回填
+        // （现有断言只覆盖缺失配置的 None 分支）。
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        let upload = object_crypto::encrypt_upload(
+            ObjectBody::from_bytes(Bytes::from_static(b"secret payload")),
+            object_crypto::EncryptRequest {
+                profile_id: "profile-a".to_string(),
+                key_id: "key-1".to_string(),
+                algorithm_preference: object_crypto::AlgorithmPreference::Auto,
+                chunk_plaintext_bytes: 1024,
+                plaintext_size: 14,
+                logical_content_type: Some("text/plain".to_string()),
+            },
+            [0x42; 32],
+        )
+        .expect("encryption should initialize");
+        let encrypted_bytes = upload.body.collect().await.expect("encrypted object bytes");
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/secret.txt".to_string(),
+                body: ObjectBody::from_bytes(encrypted_bytes.clone()),
+                size: Some(encrypted_bytes.len() as u64),
+                content_type: Some("application/octet-stream".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("encrypted object should be staged");
+
+        let resolver = |profile_id: &str| -> Option<(String, String)> {
+            Some(("env".into(), profile_id.into()))
+        };
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom)],
+            &["root".to_string()],
+            None,
+            Some(&ProviderId::Telecom),
+            &resolver,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.missing_profile_count, 0);
+        let logical = state
+            .metadata_store
+            .logical_object("root", "docs/secret.txt")
+            .expect("logical query")
+            .expect("logical present");
+        assert!(logical.encrypted);
+        assert_eq!(logical.key_source_kind.as_deref(), Some("env"));
+        assert_eq!(logical.key_source_ref.as_deref(), Some("profile-a"));
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_encrypted_object_without_header_content_type_writes_none() {
+        // 加密对象信封头无 logical_content_type 时，不得回落到 provider 类型：
+        // provider 存的是密文占位符 application/vnd.ccbg.encrypted，永非逻辑类型
+        // （写路径同场景存 None）。
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        let upload = object_crypto::encrypt_upload(
+            ObjectBody::from_bytes(Bytes::from_static(b"secret payload")),
+            object_crypto::EncryptRequest {
+                profile_id: "profile-a".to_string(),
+                key_id: "key-1".to_string(),
+                algorithm_preference: object_crypto::AlgorithmPreference::Auto,
+                chunk_plaintext_bytes: 1024,
+                plaintext_size: 14,
+                logical_content_type: None,
+            },
+            [0x42; 32],
+        )
+        .expect("encryption should initialize");
+        let encrypted_bytes = upload.body.collect().await.expect("encrypted object bytes");
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/secret.txt".to_string(),
+                body: ObjectBody::from_bytes(encrypted_bytes.clone()),
+                size: Some(encrypted_bytes.len() as u64),
+                content_type: Some(object_crypto::STORED_ENCRYPTED_CONTENT_TYPE.to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("encrypted object should be staged");
+
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom)],
+            &["root".to_string()],
+            None,
+            Some(&ProviderId::Telecom),
+            &|_| None,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.indexed_objects, 1);
+        let logical = state
+            .metadata_store
+            .logical_object("root", "docs/secret.txt")
+            .expect("logical query")
+            .expect("logical present");
+        assert!(logical.encrypted);
+        assert_eq!(
+            logical.logical_content_type, None,
+            "加密对象无 header 类型时不得回落为密文占位符"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_skips_object_with_truncated_encrypted_header() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        let upload = object_crypto::encrypt_upload(
+            ObjectBody::from_bytes(Bytes::from_static(b"secret payload")),
+            object_crypto::EncryptRequest {
+                profile_id: "profile-a".to_string(),
+                key_id: "key-1".to_string(),
+                algorithm_preference: object_crypto::AlgorithmPreference::Auto,
+                chunk_plaintext_bytes: 1024,
+                plaintext_size: 14,
+                logical_content_type: Some("text/plain".to_string()),
+            },
+            [0x42; 32],
+        )
+        .expect("encryption should initialize");
+        let encrypted_bytes = upload.body.collect().await.expect("encrypted object bytes");
+        // magic 完整（>=8 字节）但头不完整（< 50 字节）。
+        let cut = 49;
+        let truncated = &encrypted_bytes[..cut];
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/truncated.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::copy_from_slice(truncated)),
+                size: Some(truncated.len() as u64),
+                content_type: Some("application/octet-stream".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("truncated object should be staged");
+
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom)],
+            &["root".to_string()],
+            None,
+            Some(&ProviderId::Telecom),
+            &|_| None,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        assert_eq!(report.scanned_objects, 1);
+        assert_eq!(report.indexed_objects, 0);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("encrypted object header truncated"),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_skips_object_with_truncated_variable_segment() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        let upload = object_crypto::encrypt_upload(
+            ObjectBody::from_bytes(Bytes::from_static(b"secret payload")),
+            object_crypto::EncryptRequest {
+                profile_id: "profile-a".to_string(),
+                key_id: "key-1".to_string(),
+                algorithm_preference: object_crypto::AlgorithmPreference::Auto,
+                chunk_plaintext_bytes: 1024,
+                plaintext_size: 14,
+                logical_content_type: Some("text/plain".to_string()),
+            },
+            [0x42; 32],
+        )
+        .expect("encryption should initialize");
+        let encrypted_bytes = upload.body.collect().await.expect("encrypted object bytes");
+        // 固定头完整（magic 完整、header_len 字段有效）但变量段截断：
+        // 截到固定头（50 字节）后变量段一半——证明第二段 EOF 也判损坏而非明文。
+        let header_len =
+            u32::from_be_bytes(encrypted_bytes[8..12].try_into().expect("header length")) as usize;
+        assert!(header_len > 50, "test needs a variable segment");
+        let cut = 50 + (header_len - 50) / 2;
+        let truncated = &encrypted_bytes[..cut];
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/truncated-variable.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::copy_from_slice(truncated)),
+                size: Some(truncated.len() as u64),
+                content_type: Some("application/octet-stream".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("truncated object should be staged");
+
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom)],
+            &["root".to_string()],
+            None,
+            Some(&ProviderId::Telecom),
+            &|_| None,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        assert_eq!(report.scanned_objects, 1);
+        assert_eq!(report.indexed_objects, 0);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("encrypted object header truncated"),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_error_samples_cap_at_100_with_overflow_flag() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        // 101 个损坏对象（magic 完整但头截断到 49 字节）——超过样本上限 100。
+        let upload = object_crypto::encrypt_upload(
+            ObjectBody::from_bytes(Bytes::from_static(b"secret payload")),
+            object_crypto::EncryptRequest {
+                profile_id: "profile-a".to_string(),
+                key_id: "key-1".to_string(),
+                algorithm_preference: object_crypto::AlgorithmPreference::Auto,
+                chunk_plaintext_bytes: 1024,
+                plaintext_size: 14,
+                logical_content_type: Some("text/plain".to_string()),
+            },
+            [0x42; 32],
+        )
+        .expect("encryption should initialize");
+        let encrypted_bytes = upload.body.collect().await.expect("encrypted object bytes");
+        let truncated = &encrypted_bytes[..49];
+        for index in 0..101 {
+            telecom
+                .put_object(PutObjectRequest {
+                    container: "root".to_string(),
+                    key: format!("docs/corrupt-{index:03}.txt"),
+                    body: ObjectBody::from_bytes(Bytes::copy_from_slice(truncated)),
+                    size: Some(truncated.len() as u64),
+                    content_type: Some("application/octet-stream".to_string()),
+                    preferred_upload_part_size_bytes: None,
+                })
+                .await
+                .expect("corrupt object should be staged");
+        }
+
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom)],
+            &["root".to_string()],
+            None,
+            Some(&ProviderId::Telecom),
+            &|_| None,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        // 样本数封顶 100，但 error_count 全量计数，且 errors_truncated 置位（内存有界回归）。
+        assert_eq!(report.scanned_objects, 101);
+        assert_eq!(report.indexed_objects, 0);
+        assert_eq!(report.errors.len(), 100, "{:?}", report.errors);
+        assert_eq!(report.error_count, 101);
+        assert!(report.errors_truncated);
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_limit_truncates_after_limit_objects() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        for (index, name) in ["a.txt", "b.txt", "c.txt"].iter().enumerate() {
+            let body: &[u8] = [&b"alpha"[..], &b"bravo"[..], &b"charlie"[..]][index];
+            telecom
+                .put_object(PutObjectRequest {
+                    container: "root".to_string(),
+                    key: format!("docs/{name}"),
+                    body: ObjectBody::from_bytes(Bytes::from_static(body)),
+                    size: Some(body.len() as u64),
+                    content_type: Some("text/plain".to_string()),
+                    preferred_upload_part_size_bytes: None,
+                })
+                .await
+                .expect("plaintext object should be staged");
+        }
+
+        let report = rebuild_metadata_index(
+            &state.metadata_store,
+            &[(ProviderId::Telecom, telecom)],
+            &["root".to_string()],
+            Some(2),
+            Some(&ProviderId::Telecom),
+            &|_| None,
+            MetadataRebuildMode::Execute,
+        )
+        .await
+        .expect("rebuild should succeed");
+
+        // limit 约束索引条目（跨 bucket 累计）；扫描按 bucket 全量（bucket 主序流式）。
+        assert_eq!(report.scanned_objects, 3);
+        assert_eq!(report.indexed_objects, 2);
+        assert!(report.truncated);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_endpoint_preview_does_not_write() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/notes.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::from_static(b"hello notes")),
+                size: Some(11),
+                content_type: Some("text/plain".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("plaintext object should be staged");
+
+        // 同 execute 测试：其余 provider list_objects("root") 依赖环境凭据，可能成功返回
+        // 额外对象（使 indexed_objects != 1）或失败（抬高 error_count）。统一装空 "root"
+        // 容器 stub，使测试在任意环境确定性通过。
+        stub_empty_root_containers_for_non_telecom(&mut state).await;
+
+        let response = metadata_rebuild_handler(
+            State(state.clone()),
+            Json(MetadataRebuildRequest {
+                buckets: vec!["root".to_string()],
+                limit: None,
+                dry_run: true,
+                backup_password: None,
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect("preview should succeed");
+
+        assert!(response.0.dry_run);
+        assert_eq!(response.0.backup_status, "skipped-preview");
+        assert_eq!(response.0.indexed_objects, 1);
+        assert!(
+            state
+                .metadata_store
+                .logical_object("root", "docs/notes.txt")
+                .expect("logical query")
+                .is_none(),
+            "preview must not write the database"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_endpoint_execute_writes_index() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/notes.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::from_static(b"hello notes")),
+                size: Some(11),
+                content_type: Some("text/plain".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("plaintext object should be staged");
+        // 测试环境其余 provider 无凭据/无 "root" 容器，list_objects("root") 会失败并
+        // 抬高 error_count、使 audit outcome 变 "failed"。为它们装空 "root" 容器 stub，
+        // 使测试在任意环境确定性通过（见 stub_empty_root_containers_for_non_telecom）。
+        stub_empty_root_containers_for_non_telecom(&mut state).await;
+
+        let response = metadata_rebuild_handler(
+            State(state.clone()),
+            Json(MetadataRebuildRequest {
+                buckets: vec!["root".to_string()],
+                limit: None,
+                dry_run: false,
+                backup_password: None,
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect("execute should succeed");
+
+        assert!(!response.0.dry_run);
+        assert_eq!(response.0.backup_status, "skipped-no-password");
+        assert_eq!(response.0.indexed_objects, 1);
+        assert!(
+            response.0.errors.is_empty(),
+            "unexpected errors: {:#?}",
+            response.0.errors
+        );
+        let history = control_plane_snapshot(&state).object_action_history;
+        let rebuild_audit = history
+            .iter()
+            .find(|entry| entry.action == "metadata-rebuild")
+            .expect("metadata-rebuild audit entry");
+        assert_eq!(rebuild_audit.outcome, "success");
+        assert_eq!(rebuild_audit.requested, 1);
+        assert_eq!(rebuild_audit.completed, 1);
+        let logical = state
+            .metadata_store
+            .logical_object("root", "docs/notes.txt")
+            .expect("logical query")
+            .expect("logical present");
+        assert!(!logical.encrypted);
+        assert_eq!(logical.plaintext_size, 11);
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_backup_failure_records_failed_audit_and_writes_nothing() {
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/notes.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::from_static(b"hello notes")),
+                size: Some(11),
+                content_type: Some("text/plain".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("plaintext object should be staged");
+        // 其余 provider 不相关：备份在扫描/写入前失败，测试仍须确定性通过。
+        stub_empty_root_containers_for_non_telecom(&mut state).await;
+
+        // 让备份目录指向一个已存在的普通文件，create_dir_all 必然失败 → 备份失败路径。
+        let blocking_file = temp_db_path().replace(".db", "-backup-blocker");
+        std::fs::write(&blocking_file, b"blocker").expect("blocker file should write");
+        {
+            let mut control_plane = mutex_recover(state.control_plane.lock());
+            control_plane.gateway_backup_policy.local_directory = blocking_file.clone();
+        }
+
+        let error = metadata_rebuild_handler(
+            State(state.clone()),
+            Json(MetadataRebuildRequest {
+                buckets: vec!["root".to_string()],
+                limit: None,
+                dry_run: false,
+                backup_password: Some("pw".to_string()),
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect_err("backup failure must surface as Err");
+
+        let ApiError(BlobError::Configuration(error_text)) = error else {
+            panic!("expected Configuration error, got {error:?}");
+        };
+        assert!(
+            error_text.contains("rebuild backup failed"),
+            "unexpected error: {error_text}"
+        );
+
+        let history = control_plane_snapshot(&state).object_action_history;
+        let rebuild_audit = history
+            .iter()
+            .find(|entry| entry.action == "metadata-rebuild")
+            .expect("metadata-rebuild audit entry");
+        assert_eq!(rebuild_audit.outcome, "failed");
+        assert!(
+            rebuild_audit
+                .description
+                .contains("metadata rebuild backup failed"),
+            "audit description: {}",
+            rebuild_audit.description
+        );
+
+        // 备份失败后重建未开始：不写任何索引行。
+        assert!(
+            state
+                .metadata_store
+                .logical_object("root", "docs/notes.txt")
+                .expect("logical query")
+                .is_none(),
+            "backup failure must not write any index row"
+        );
+        let _ = std::fs::remove_file(&blocking_file);
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_execute_with_real_backup_succeeds_and_records_path() {
+        // runbook 主路径端到端：execute + 有效备份目录 + backup_password → 成功，
+        // backup_status 是归档路径且文件存在，审计 outcome="success" 且 message 含归档路径
+        // （审计是恢复步骤的持久记录；见 minor 3）。
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/notes.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::from_static(b"hello notes")),
+                size: Some(11),
+                content_type: Some("text/plain".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("plaintext object should be staged");
+        stub_empty_root_containers_for_non_telecom(&mut state).await;
+
+        // tempfile::TempDir：Drop 时删除（即使断言中途失败也不泄漏临时目录）。
+        let backup_dir = tempfile::tempdir().expect("backup dir should create");
+        {
+            let mut control_plane = mutex_recover(state.control_plane.lock());
+            control_plane.gateway_backup_policy.local_directory =
+                backup_dir.path().display().to_string();
+        }
+
+        let response = metadata_rebuild_handler(
+            State(state.clone()),
+            Json(MetadataRebuildRequest {
+                buckets: vec!["root".to_string()],
+                limit: None,
+                dry_run: false,
+                backup_password: Some("pw".to_string()),
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect("execute with a valid backup must succeed");
+
+        assert!(
+            response.0.backup_status.starts_with(
+                backup_dir
+                    .path()
+                    .to_str()
+                    .expect("backup dir path must be valid UTF-8")
+            ),
+            "backup_status should be an archive under the backup dir: {}",
+            response.0.backup_status
+        );
+        assert!(
+            std::path::Path::new(&response.0.backup_status).is_file(),
+            "archive file must exist: {}",
+            response.0.backup_status
+        );
+
+        let history = control_plane_snapshot(&state).object_action_history;
+        let rebuild_audit = history
+            .iter()
+            .find(|entry| entry.action == "metadata-rebuild")
+            .expect("metadata-rebuild audit entry");
+        assert_eq!(rebuild_audit.outcome, "success");
+        assert!(
+            rebuild_audit.message.contains(&response.0.backup_status),
+            "audit message must carry the archive path: {}",
+            rebuild_audit.message
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_execute_failure_audit_records_backup_path() {
+        // 引擎级失败（超限 bucket）经 handler：客户端只见 Err，backup_status 到不了
+        // 客户端，故失败审计必须自行携带跑前备份归档路径——它才是恢复步骤的持久
+        // 记录（minor 1）。
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        for index in 0..=MAX_REBUILD_DISCOVERED_RECORDS_PER_BUCKET {
+            telecom
+                .put_object(PutObjectRequest {
+                    container: "root".to_string(),
+                    key: format!("obj-{index:05}.txt"),
+                    body: ObjectBody::from_bytes(Bytes::from_static(b"rebuild cap probe")),
+                    size: Some(19),
+                    content_type: Some("text/plain".to_string()),
+                    preferred_upload_part_size_bytes: None,
+                })
+                .await
+                .expect("probe object should be staged");
+        }
+        stub_empty_root_containers_for_non_telecom(&mut state).await;
+
+        // tempfile::TempDir：Drop 时删除（即使断言中途失败也不泄漏临时目录）。
+        let backup_dir = tempfile::tempdir().expect("backup dir should create");
+        {
+            let mut control_plane = mutex_recover(state.control_plane.lock());
+            control_plane.gateway_backup_policy.local_directory =
+                backup_dir.path().display().to_string();
+        }
+
+        let error = metadata_rebuild_handler(
+            State(state.clone()),
+            Json(MetadataRebuildRequest {
+                buckets: vec!["root".to_string()],
+                limit: None,
+                dry_run: false,
+                backup_password: Some("pw".to_string()),
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect_err("over-cap bucket must fail the whole rebuild");
+
+        let ApiError(BlobError::Configuration(error_text)) = error else {
+            panic!("expected Configuration error, got {error:?}");
+        };
+        assert!(
+            error_text.contains("records (replicas included)"),
+            "unexpected error: {error_text}"
+        );
+
+        let history = control_plane_snapshot(&state).object_action_history;
+        let rebuild_audit = history
+            .iter()
+            .find(|entry| entry.action == "metadata-rebuild")
+            .expect("metadata-rebuild audit entry");
+        assert_eq!(rebuild_audit.outcome, "failed");
+        let backup_dir_prefix = backup_dir
+            .path()
+            .to_str()
+            .expect("backup dir path must be valid UTF-8");
+        assert!(
+            rebuild_audit.message.contains("跑前备份归档")
+                && rebuild_audit.message.contains(backup_dir_prefix),
+            "failure audit must locate the pre-run backup archive: {}",
+            rebuild_audit.message
+        );
+        assert!(
+            rebuild_audit
+                .consistency_note
+                .contains("pre-run backup archive")
+                && rebuild_audit.consistency_note.contains(backup_dir_prefix),
+            "failure audit consistency note must locate the archive: {}",
+            rebuild_audit.consistency_note
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_rejects_empty_buckets() {
+        let state = test_state();
+        // 请求未给 buckets 且控制面未配置 selected_buckets → 空集合 → 400。
+        let error = metadata_rebuild_handler(
+            State(state),
+            Json(MetadataRebuildRequest {
+                buckets: Vec::new(),
+                limit: None,
+                dry_run: true,
+                backup_password: None,
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect_err("empty buckets must be rejected");
+        let ApiError(BlobError::Configuration(error_text)) = error else {
+            panic!("expected Configuration error, got {error:?}");
+        };
+        assert!(
+            error_text.contains("no buckets selected for metadata rebuild"),
+            "unexpected error: {error_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_dedups_repeated_buckets() {
+        // 显式重复 bucket 只扫一次（保持首次出现顺序去重；见 handler）。
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/notes.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::from_static(b"hello notes")),
+                size: Some(11),
+                content_type: Some("text/plain".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("plaintext object should be staged");
+        stub_empty_root_containers_for_non_telecom(&mut state).await;
+
+        let response = metadata_rebuild_handler(
+            State(state),
+            Json(MetadataRebuildRequest {
+                buckets: vec!["root".to_string(), "root".to_string()],
+                limit: None,
+                dry_run: true,
+                backup_password: None,
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect("repeated buckets must be accepted after dedup");
+        assert_eq!(
+            response.0.scanned_objects, 1,
+            "repeated bucket must be scanned once"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_empty_buckets_falls_back_to_control_plane_selection() {
+        // 请求未给 buckets → 回退控制面 `onedrive_policy.selected_buckets`（§7 Nano 全路径）。
+        let mut state = test_state();
+        let telecom: DynBackend = Arc::new(StubBackend::new());
+        replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+        telecom
+            .put_object(PutObjectRequest {
+                container: "root".to_string(),
+                key: "docs/notes.txt".to_string(),
+                body: ObjectBody::from_bytes(Bytes::from_static(b"hello notes")),
+                size: Some(11),
+                content_type: Some("text/plain".to_string()),
+                preferred_upload_part_size_bytes: None,
+            })
+            .await
+            .expect("plaintext object should be staged");
+        stub_empty_root_containers_for_non_telecom(&mut state).await;
+        {
+            let mut control_plane = mutex_recover(state.control_plane.lock());
+            control_plane.onedrive_policy.selected_buckets = vec!["root".to_string()];
+        }
+
+        let response = metadata_rebuild_handler(
+            State(state),
+            Json(MetadataRebuildRequest {
+                buckets: Vec::new(),
+                limit: None,
+                dry_run: true,
+                backup_password: None,
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect("fallback to selected buckets must succeed");
+        assert_eq!(
+            response.0.scanned_objects, 1,
+            "empty request buckets must fall back to selected_buckets"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_rejects_zero_limit() {
+        let state = test_state();
+        let error = metadata_rebuild_handler(
+            State(state),
+            Json(MetadataRebuildRequest {
+                buckets: vec!["root".to_string()],
+                limit: Some(0),
+                dry_run: true,
+                backup_password: None,
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect_err("limit 0 must be rejected");
+        let ApiError(BlobError::Configuration(error_text)) = error else {
+            panic!("expected Configuration error, got {error:?}");
+        };
+        assert!(
+            error_text.contains("metadata rebuild limit must be >= 1"),
+            "unexpected error: {error_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_rejects_no_configured_providers() {
+        let state = test_state();
+        // 清空 backend 注册表 → 枚举不出任何对象；与空 bucket 对称，须 400 而非空成功报告。
+        state
+            .backends
+            .lock()
+            .expect("backend registry poisoned")
+            .clear();
+        let error = metadata_rebuild_handler(
+            State(state),
+            Json(MetadataRebuildRequest {
+                buckets: vec!["root".to_string()],
+                limit: None,
+                dry_run: true,
+                backup_password: None,
+                operator: None,
+                ticket: None,
+                notes: None,
+            }),
+        )
+        .await
+        .expect_err("zero configured providers must be rejected");
+        let ApiError(BlobError::Configuration(error_text)) = error else {
+            panic!("expected Configuration error, got {error:?}");
+        };
+        assert!(
+            error_text.contains("no providers configured for metadata rebuild"),
+            "unexpected error: {error_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_rebuild_rejects_bucket_above_discovery_cap() {
+        // per-bucket 发现记录上限：超限整次失败（不得静默截断——截断会破坏 preview→execute
+        // 的条目集合一致性）；preview 与 execute 对称（§7 声明）。
+        for mode in [MetadataRebuildMode::Preview, MetadataRebuildMode::Execute] {
+            let mut state = test_state();
+            let telecom: DynBackend = Arc::new(StubBackend::new());
+            replace_backend(&mut state, ProviderId::Telecom, telecom.clone());
+            for index in 0..=MAX_REBUILD_DISCOVERED_RECORDS_PER_BUCKET {
+                telecom
+                    .put_object(PutObjectRequest {
+                        container: "root".to_string(),
+                        key: format!("obj-{index:05}.txt"),
+                        body: ObjectBody::from_bytes(Bytes::from_static(b"rebuild cap probe")),
+                        size: Some(19),
+                        content_type: Some("text/plain".to_string()),
+                        preferred_upload_part_size_bytes: None,
+                    })
+                    .await
+                    .expect("probe object should be staged");
+            }
+
+            let error = rebuild_metadata_index(
+                &state.metadata_store,
+                &[(ProviderId::Telecom, telecom)],
+                &["root".to_string()],
+                None,
+                Some(&ProviderId::Telecom),
+                &|_| None,
+                mode,
+            )
+            .await
+            .expect_err("discovery cap must be enforced");
+            match error {
+                BlobError::Configuration(text) => assert!(
+                    text.contains("records (replicas included)"),
+                    "unexpected error: {text}"
+                ),
+                other => panic!("expected Configuration error, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

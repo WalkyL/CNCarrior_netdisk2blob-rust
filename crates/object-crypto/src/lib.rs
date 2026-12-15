@@ -14,6 +14,7 @@ use thiserror::Error;
 
 const ENVELOPE_MAGIC: &[u8; 8] = b"CCBGENC1";
 const ENVELOPE_FIXED_HEADER_LEN: usize = 50;
+const MAX_ENVELOPE_HEADER_LEN: u32 = 1024 * 1024; // 合法头远小于 1 MiB
 const AEAD_TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const CHUNK_NONCE_PREFIX_LEN: usize = 4;
@@ -103,6 +104,16 @@ pub enum CryptoError {
     KeyWrap(String),
     #[error("failed to unwrap object key: {0}")]
     KeyUnwrap(String),
+    #[error("unexpected EOF while reading {wanted} encrypted bytes (read {read})")]
+    UnexpectedEof { wanted: usize, read: usize },
+    #[error("missing CCBGENC1 envelope header")]
+    MissingEnvelopeMagic,
+    #[error("encrypted object header truncated after {bytes_read} bytes")]
+    EnvelopeHeaderTruncated { bytes_read: usize },
+    #[error(
+        "invalid encrypted object header length {header_len} (expected {ENVELOPE_FIXED_HEADER_LEN}..={MAX_ENVELOPE_HEADER_LEN})"
+    )]
+    InvalidEnvelopeHeaderLength { header_len: u32 },
 }
 
 impl EncryptRequest {
@@ -571,19 +582,28 @@ struct ParsedEnvelopeHeader {
 async fn read_envelope_header(
     cursor: &mut StreamCursor,
 ) -> Result<ParsedEnvelopeHeader, CryptoError> {
-    let fixed = cursor.read_exact(ENVELOPE_FIXED_HEADER_LEN).await?;
+    let fixed = match cursor.read_exact(ENVELOPE_FIXED_HEADER_LEN).await {
+        Ok(fixed) => fixed,
+        Err(CryptoError::UnexpectedEof { read, .. }) => {
+            // 区分：已读含完整 magic → 头截断（损坏）；否则未加密（非 CCBGENC1 对象）。
+            if read >= ENVELOPE_MAGIC.len()
+                && &cursor.pending[..ENVELOPE_MAGIC.len()] == ENVELOPE_MAGIC
+            {
+                return Err(CryptoError::EnvelopeHeaderTruncated { bytes_read: read });
+            }
+            return Err(CryptoError::MissingEnvelopeMagic);
+        }
+        Err(error) => return Err(error),
+    };
     if &fixed[..ENVELOPE_MAGIC.len()] != ENVELOPE_MAGIC {
-        return Err(CryptoError::InvalidObject(
-            "missing CCBGENC1 envelope header".to_string(),
-        ));
+        return Err(CryptoError::MissingEnvelopeMagic);
     }
 
     let header_len = u32::from_be_bytes(fixed[8..12].try_into().expect("header length"));
-    if header_len < ENVELOPE_FIXED_HEADER_LEN as u32 {
-        return Err(CryptoError::InvalidObject(format!(
-            "encrypted object header length {} is smaller than fixed prefix {}",
-            header_len, ENVELOPE_FIXED_HEADER_LEN
-        )));
+    // 损坏头：长度字段越界（<50 或 >1 MiB）——typed 变体，不信任不可信输入
+    // （header_len 巨大会令 read_exact 缓冲整对象到 pending，破坏内存有界）。
+    if !(ENVELOPE_FIXED_HEADER_LEN as u32..=MAX_ENVELOPE_HEADER_LEN).contains(&header_len) {
+        return Err(CryptoError::InvalidEnvelopeHeaderLength { header_len });
     }
 
     let algorithm = RuntimeAlgorithm::from_id(fixed[12])?;
@@ -603,7 +623,16 @@ async fn read_envelope_header(
     key_wrap_nonce.copy_from_slice(&fixed[38..50]);
 
     let variable_len = header_len as usize - ENVELOPE_FIXED_HEADER_LEN;
-    let variable = cursor.read_exact(variable_len).await?;
+    let variable = match cursor.read_exact(variable_len).await {
+        Ok(variable) => variable,
+        Err(CryptoError::UnexpectedEof { read, .. }) => {
+            // 固定头已确认含完整 magic；变量段截断 → 头损坏。
+            return Err(CryptoError::EnvelopeHeaderTruncated {
+                bytes_read: ENVELOPE_FIXED_HEADER_LEN + read,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     if variable.len() != key_id_len + profile_id_len + content_type_len + wrapped_key_len {
         return Err(CryptoError::InvalidObject(format!(
             "header payload length {} does not match encoded field sizes {}",
@@ -668,6 +697,25 @@ async fn read_envelope_header(
         wrapped_data_key: Bytes::from(wrapped_data_key),
         header_bytes: Bytes::from(header),
     })
+}
+
+/// 尝试读取一个网盘对象头的加密元数据。
+///
+/// 读对象流的前缀（固定头 50 字节 + 变量段），**不消费整个流**，因此可用于
+/// 索引就地重建（R12）：判断对象是否加密并取得 `EncryptedObjectMetadata`，
+/// 而无需下载完整对象。若对象不带 `CCBGENC1` 头（未加密），返回 `Ok(None)`。
+///
+/// 流由调用方按值移入（`ObjectBody::into_stream`）；本函数读取所需字节后即返回，
+/// 剩余流随游标一同丢弃（调用方无法继续读取该流）。
+pub async fn try_read_encrypted_object_metadata(
+    stream: ObjectBodyStream,
+) -> Result<Option<EncryptedObjectMetadata>, CryptoError> {
+    let mut cursor = StreamCursor::new(stream);
+    match read_envelope_header(&mut cursor).await {
+        Ok(header) => Ok(Some(header.metadata)),
+        Err(CryptoError::MissingEnvelopeMagic) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn chunk_nonce(prefix: [u8; CHUNK_NONCE_PREFIX_LEN], index: u64) -> [u8; NONCE_LEN] {
@@ -811,10 +859,10 @@ impl StreamCursor {
                 Some(Ok(bytes)) => self.pending.extend_from_slice(bytes.as_ref()),
                 Some(Err(error)) => return Err(CryptoError::BodyStream(error.to_string())),
                 None => {
-                    return Err(CryptoError::InvalidObject(format!(
-                        "unexpected EOF while reading {} encrypted bytes",
-                        len
-                    )));
+                    return Err(CryptoError::UnexpectedEof {
+                        wanted: len,
+                        read: self.pending.len(),
+                    });
                 }
             }
         }
@@ -1627,6 +1675,69 @@ mod tests {
         let result =
             prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xDD; 32]).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn zero_header_length_fails() {
+        let request = EncryptRequest {
+            profile_id: "p".to_string(),
+            key_id: "k".to_string(),
+            algorithm_preference: AlgorithmPreference::Auto,
+            chunk_plaintext_bytes: 1024,
+            plaintext_size: b"zero header test".len() as u64,
+            logical_content_type: None,
+        };
+        let upload = encrypt_upload(
+            ObjectBody::from_bytes(Bytes::from_static(b"zero header test")),
+            request,
+            [0xEE; 32],
+        )
+        .expect("encrypt");
+        let encrypted = upload.body.collect().await.expect("collect");
+        let mut buf = BytesMut::from(encrypted.as_ref());
+
+        // Set header length to 0 (magic intact, corrupt length field)
+        buf[8..12].copy_from_slice(&0u32.to_be_bytes());
+
+        let result =
+            prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xEE; 32]).await;
+        assert!(matches!(
+            result,
+            Err(CryptoError::InvalidEnvelopeHeaderLength { header_len: 0 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn huge_header_length_fails_fast() {
+        let request = EncryptRequest {
+            profile_id: "p".to_string(),
+            key_id: "k".to_string(),
+            algorithm_preference: AlgorithmPreference::Auto,
+            chunk_plaintext_bytes: 1024,
+            plaintext_size: b"huge header test".len() as u64,
+            logical_content_type: None,
+        };
+        let upload = encrypt_upload(
+            ObjectBody::from_bytes(Bytes::from_static(b"huge header test")),
+            request,
+            [0xEF; 32],
+        )
+        .expect("encrypt");
+        let encrypted = upload.body.collect().await.expect("collect");
+        let mut buf = BytesMut::from(encrypted.as_ref());
+
+        // Set header length to u32::MAX (magic intact): must fail fast, not
+        // buffer the whole stream into the pending cursor.
+        buf[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+
+        let result =
+            prepare_decrypt_download(ObjectBody::from_bytes(buf.freeze()), [0xEF; 32]).await;
+        assert!(matches!(
+            result,
+            Err(CryptoError::InvalidEnvelopeHeaderLength {
+                header_len: u32::MAX
+            })
+        ));
     }
 
     #[tokio::test]

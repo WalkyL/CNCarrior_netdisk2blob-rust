@@ -689,6 +689,19 @@ pub trait BlobBackend: Send + Sync {
             request.destination_key
         )))
     }
+
+    /// 将网盘对象 key 转回逻辑（用户可见）key。
+    ///
+    /// provider adapter 覆盖此方法以剥离托管前缀（`managed_root`）；默认实现
+    /// 返回原样，适用于不编码托管前缀的后端（如 `StubBackend`）。用于索引就地
+    /// 重建（R12）：枚举网盘对象后反推逻辑 `bucket/key`。
+    fn user_visible_object_key(
+        &self,
+        _container: &str,
+        provider_key: &str,
+    ) -> Result<String, BlobError> {
+        Ok(provider_key.to_string())
+    }
 }
 
 struct StubObject {
