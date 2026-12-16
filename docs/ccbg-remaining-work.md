@@ -186,3 +186,11 @@
 - **ADR-007 评审**:独立评审者核验 `git diff` 3 处一致、提取内联 `<script>` `node --check` 通过(exit 0)、事件链/翻译/风格/内存全通过,**APPROVE**。**门禁说明**:本环境无 GLM-5.3/kimi-k3 @max 路由(`list_subagent_models` 仅 `tavoryx/sensenova-6.8-flash-lite`),本次评审用可用模型并如实记录;如需 @max 双审可在具备 GLM/kimi 路由的环境补做。
 - **部署**:`main.rs:15051` 每请求调 `admin_index_template_source()`(内部 `fs::read_to_string`)→ `.49` 无 `CCBG_ADMIN_INDEX_TEMPLATE[_FILE]` 覆盖、候选优先 `bin_dir/assets/admin/index.html`(= `/opt/ccbg/assets/admin/index.html`)→ **scp 改后文件即热生效**,无需重编译/重启二进制。浏览器端需 **Ctrl+F5 硬刷新**以清除旧缓存。
 - **数据面缺口(未变)**:R5 联通凭据 `RSP_CODE=1001` 仍为唯一数据面缺口。
+
+### 2026-12-17(CDP 脚本生成器默认脚本类型改为 PowerShell)
+
+- **需求**:用户明确「默认脚本类型改 PowerShell」——生成器默认产出 PowerShell 脚本,避免把 CMD 脚本粘进 PowerShell 报错(用户最初把含 `REM`/`>nul`/`%TEMP%` 的 CMD 脚本粘进 PowerShell 5.1 报错)。
+- **变更**(`crates/gatewayd/assets/admin/index.html`,+4 −4,4 处,均 `cmd`→`powershell`):①初始 state `shell:'cmd'`→`'powershell'`(5226);②`ensureBrowserHelpState` windows 分支默认赋值 `'cmd'`→`'powershell'`(8025,条件 `!shell || shell==='sh'` 不变,尊重用户显式选择);③`getResolvedBrowserHelpState` 兜底 `|| 'cmd'`→`|| 'powershell'`(8052,空→PS、显式 cmd 保留);④`renderBrowserHelpShellOptions` 选项顺序对调(8236-8237,powershell 第一、cmd 第二,`selected` 逻辑不变)。非 windows 仍 `sh`;注释前缀(8203 `cmd`→`REM` 否则 `#`)与 verify 分支(8205-8211)未改。
+- **验证**:本机 Edge CDP 加载改后文件——`selectValue='powershell'`、`preInitial='# Run this...'`(默认 PS)、`preCmd='REM ...'`(切 cmd)、`prePwsh='# ...'`(切 PS)、`shellNow='powershell'`;无 JS 错误。
+- **ADR-007 评审**:独立评审者核验 A-H 八项全通过,**APPROVE**(默认目标/显式选择保留/兜底正确/选项顺序/分支一致/非 windows 不受影响/语法 `node --check` exit 0/CMD 用户可接受)。门禁模型说明同前(本环境无 GLM-5.3/kimi-k3 @max 路由,已如实记录)。
+- **部署**:与生成按钮同次部署方式——scp 到 `.49` `/opt/ccbg/assets/admin/index.html` 热生效(main.rs 每请求读文件);用户浏览器 Ctrl+F5。CMD 用户需手动切「CMD」(第二位)保留兼容。

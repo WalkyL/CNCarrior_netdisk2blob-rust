@@ -5223,7 +5223,7 @@ Copyright (c) 2026 walky
       portOverride: '',
       os: 'auto',
       browser: 'auto',
-      shell: 'cmd',
+      shell: 'powershell',
       versionOverride: '',
     };
     let objectActionHistory = [];
@@ -8022,7 +8022,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         : (String(browserHelpState.os || defaults.os || 'windows').trim() || 'windows');
       if (normalizedOs === 'windows') {
         if (!browserHelpState.shell || browserHelpState.shell === 'sh') {
-          browserHelpState.shell = 'cmd';
+          browserHelpState.shell = 'powershell';
         }
       } else {
         browserHelpState.shell = 'sh';
@@ -8049,7 +8049,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
           ? (defaults.browser || 'edge')
           : (String(browserHelpState.browser || defaults.browser || 'edge').trim() || 'edge'),
         shell: resolvedOs === 'windows'
-          ? (String(browserHelpState.shell || 'cmd').trim() || 'cmd')
+          ? (String(browserHelpState.shell || 'powershell').trim() || 'powershell')
           : 'sh',
         version: String(browserHelpState.versionOverride || defaults.version || '').trim(),
       };
@@ -8233,8 +8233,8 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         return `<option value="sh" selected>${escapeHtml(tr('browser.help.shell.sh', {}, 'Shell'))}</option>`;
       }
       const options = [
-        { value: 'cmd', label: tr('browser.help.shell.cmd', {}, 'CMD') },
         { value: 'powershell', label: tr('browser.help.shell.powershell', {}, 'PowerShell') },
+        { value: 'cmd', label: tr('browser.help.shell.cmd', {}, 'CMD') },
       ];
       return options.map(option => `<option value="${option.value}" ${option.value === selected ? 'selected' : ''}>${option.label}</option>`).join('');
     }
