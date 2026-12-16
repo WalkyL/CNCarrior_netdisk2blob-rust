@@ -4502,6 +4502,7 @@ Copyright (c) 2026 walky
         'Recommended Script': '建议脚本',
         'Run this on the browser host. It tries to add only the missing pieces and keeps using the same dedicated CDP profile.': '在浏览器主机上执行它。脚本会尽量只补齐缺失部分，并持续复用同一份专用 CDP 配置目录。',
         'Copy Script': '复制脚本',
+        'Generate Script': '生成脚本',
         'Verification Commands': '验证命令',
         'Run this in an elevated Windows shell because firewall and portproxy changes are required.': '请在提权后的 Windows shell 里执行，因为这里需要修改防火墙和端口代理。',
         'Run this on the browser host machine, not on the soft router. If you launch it over SSH, make sure that machine still has a usable desktop session for the browser.': '请在浏览器主机上执行，不要在软路由上执行。如果你通过 SSH 启动，请确认那台机器仍然有可用的桌面会话供浏览器使用。',
@@ -8259,6 +8260,12 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       }
       renderBrowserHelpPanel();
     }
+    function regenerateBrowserHelpScript() {
+      // Force a fresh panel render so the generated script always reflects the
+      // selectors currently shown. This gives users an explicit "Generate Script"
+      // action instead of relying solely on the onchange auto-refresh.
+      renderBrowserHelpPanel();
+    }
     async function copyBrowserHelpScript(kind) {
       const state = getResolvedBrowserHelpState();
       const text = kind === 'verify'
@@ -8353,7 +8360,10 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
                 <div class="cdp-script-section-title">${escapeHtml(tr('Recommended Script', {}, 'Recommended Script'))}</div>
                 <div class="cdp-script-section-sub">${escapeHtml(tr('Run this on the browser host. It tries to add only the missing pieces and keeps using the same dedicated CDP profile.', {}, 'Run this on the browser host. It tries to add only the missing pieces and keeps using the same dedicated CDP profile.'))}</div>
               </div>
-              <button class="secondary" type="button" onclick="copyBrowserHelpScript('primary')">${escapeHtml(tr('Copy Script', {}, 'Copy Script'))}</button>
+              <div style="display:flex;gap:8px;">
+                <button class="secondary" type="button" onclick="regenerateBrowserHelpScript()">${escapeHtml(tr('Generate Script', {}, 'Generate Script'))}</button>
+                <button class="secondary" type="button" onclick="copyBrowserHelpScript('primary')">${escapeHtml(tr('Copy Script', {}, 'Copy Script'))}</button>
+              </div>
             </div>
             <pre>${escapeHtml(buildBrowserHelpPrimaryScript(state))}</pre>
           </div>
