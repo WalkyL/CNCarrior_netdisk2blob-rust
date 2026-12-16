@@ -5220,7 +5220,9 @@ Copyright (c) 2026 walky
     let browserHelpState = {
       endpointId: '',
       hostOverride: '',
+      hostOverrideTouched: false,
       portOverride: '',
+      portOverrideTouched: false,
       os: 'auto',
       browser: 'auto',
       shell: 'powershell',
@@ -8003,10 +8005,10 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       if (!browserHelpState.endpointId || forceReset) {
         browserHelpState.endpointId = endpoint?.id || '';
       }
-      if (forceReset || !String(browserHelpState.hostOverride || '').trim()) {
+      if ((forceReset && !browserHelpState.hostOverrideTouched) || !String(browserHelpState.hostOverride || '').trim()) {
         browserHelpState.hostOverride = defaults.host;
       }
-      if (forceReset || !String(browserHelpState.portOverride || '').trim()) {
+      if ((forceReset && !browserHelpState.portOverrideTouched) || !String(browserHelpState.portOverride || '').trim()) {
         browserHelpState.portOverride = String(defaults.port);
       }
       if (forceReset || !String(browserHelpState.versionOverride || '').trim()) {
@@ -8252,14 +8254,57 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
     function updateBrowserHelpField(field, value) {
       if (field === 'endpointId') {
         browserHelpState.endpointId = String(value || '').trim();
+        // Switching the target endpoint is an explicit operator choice to load that
+        // endpoint's address, so clear the explicit-override flags and let the reset
+        // apply the newly selected endpoint's host/port (same as before this fix).
+        browserHelpState.hostOverrideTouched = false;
+        browserHelpState.portOverrideTouched = false;
         ensureBrowserHelpState(true);
       } else if (field === 'os') {
         browserHelpState.os = String(value || '').trim();
         ensureBrowserHelpState(false);
       } else {
         browserHelpState[field] = String(value || '').trim();
+        if (field === 'hostOverride') {
+          browserHelpState.hostOverrideTouched = true;
+        } else if (field === 'portOverride') {
+          browserHelpState.portOverrideTouched = true;
+        }
       }
       renderBrowserHelpPanel();
+    }
+    function updateBrowserHelpFieldLive(field, element) {
+      // Live commit while typing. The host / port / version inputs previously used
+      // onchange only, so the CDP URL capsule and the generated script stayed at the
+      // old address until the field lost focus — the "code doesn't follow the IP"
+      // symptom. Keep the typed value in state and refresh only the derived preview
+      // nodes; re-rendering the whole panel here would destroy the focused input.
+      browserHelpState[field] = element && element.value !== undefined ? String(element.value || '') : '';
+      if (field === 'hostOverride') {
+        browserHelpState.hostOverrideTouched = true;
+      } else if (field === 'portOverride') {
+        browserHelpState.portOverrideTouched = true;
+      }
+      renderBrowserHelpLivePreview();
+    }
+    function renderBrowserHelpLivePreview() {
+      const panel = document.getElementById('auth-capture-browser-help-panel');
+      if (!panel) {
+        return;
+      }
+      const state = getResolvedBrowserHelpState();
+      const cdpUrl = `http://${state.host}:${state.port}`;
+      const monoNodes = panel.querySelectorAll('.cdp-chip .mono');
+      if (monoNodes.length) {
+        monoNodes[0].textContent = cdpUrl;
+      }
+      const preNodes = panel.querySelectorAll('pre');
+      if (preNodes.length >= 1) {
+        preNodes[0].textContent = buildBrowserHelpPrimaryScript(state);
+      }
+      if (preNodes.length >= 2) {
+        preNodes[1].textContent = buildBrowserHelpVerifyScript(state);
+      }
     }
     function flushBrowserHelpInput() {
       // Commit a field that is still focused. The LAN host / port / browser / shell
@@ -8337,12 +8382,12 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             </label>
             <label>
               ${escapeHtml(tr('LAN Host / IP', {}, 'LAN Host / IP'))}
-              <input type="text" value="${escapeHtmlAttr(state.host)}" onchange="updateBrowserHelpField('hostOverride', this.value)" />
+              <input type="text" value="${escapeHtmlAttr(state.host)}" oninput="updateBrowserHelpFieldLive('hostOverride', this)" onchange="updateBrowserHelpField('hostOverride', this.value)" />
               <div class="cdp-script-help">${escapeHtml(tr('Fill the browser host LAN address that the gateway can actually reach.', {}, 'Fill the browser host LAN address that the gateway can actually reach.'))}</div>
             </label>
             <label>
               ${escapeHtml(tr('CDP Port', {}, 'CDP Port'))}
-              <input type="number" min="1" max="65535" value="${escapeHtmlAttr(String(state.port))}" onchange="updateBrowserHelpField('portOverride', this.value)" />
+              <input type="number" min="1" max="65535" value="${escapeHtmlAttr(String(state.port))}" oninput="updateBrowserHelpFieldLive('portOverride', this)" onchange="updateBrowserHelpField('portOverride', this.value)" />
             </label>
             <label>
               ${escapeHtml(tr('Target OS', {}, 'Target OS'))}
@@ -8364,7 +8409,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             </label>
             <label class="cdp-script-wide">
               ${escapeHtml(tr('Browser Version Note', {}, 'Browser Version Note'))}
-              <input type="text" value="${escapeHtmlAttr(state.version)}" placeholder="${escapeHtmlAttr(tr('browser.help.browser.auto', {}, 'Auto'))}" onchange="updateBrowserHelpField('versionOverride', this.value)" />
+              <input type="text" value="${escapeHtmlAttr(state.version)}" placeholder="${escapeHtmlAttr(tr('browser.help.browser.auto', {}, 'Auto'))}" oninput="updateBrowserHelpFieldLive('versionOverride', this)" onchange="updateBrowserHelpField('versionOverride', this.value)" />
               <div class="cdp-script-help">${escapeHtml(tr('This is only an operator reminder. It normally does not change the generated commands.', {}, 'This is only an operator reminder. It normally does not change the generated commands.'))}</div>
             </label>
           </div>
