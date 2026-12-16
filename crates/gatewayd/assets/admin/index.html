@@ -7909,6 +7909,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       }
       node.textContent = localizeUiMessage(message);
       node.className = tone === 'ok' ? 'flash status-ok' : 'flash status-warn';
+      node.scrollIntoView({ block: 'nearest', behavior: 'auto' });
     }
     function authCaptureBrowserEndpointPreferredOrder() {
       return authCaptureBrowserEndpointsState
@@ -8260,13 +8261,23 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       }
       renderBrowserHelpPanel();
     }
+    function flushBrowserHelpInput() {
+      // Commit a field that is still focused. The LAN host / port / browser / shell
+      // inputs use onchange, so an operator who typed a value but has not blurred
+      // the field yet would otherwise keep seeing the previous script.
+      const ae = document.activeElement;
+      if (ae && ae.blur && ae.closest && ae.closest('#auth-capture-browser-help-panel')) {
+        ae.blur();
+      }
+    }
     function regenerateBrowserHelpScript() {
-      // Force a fresh panel render so the generated script always reflects the
-      // selectors currently shown. This gives users an explicit "Generate Script"
-      // action instead of relying solely on the onchange auto-refresh.
+      // Commit any field still being edited, then force a fresh panel render so the
+      // generated script always reflects the values currently shown in the form.
+      flushBrowserHelpInput();
       renderBrowserHelpPanel();
     }
     async function copyBrowserHelpScript(kind) {
+      flushBrowserHelpInput();
       const state = getResolvedBrowserHelpState();
       const text = kind === 'verify'
         ? buildBrowserHelpVerifyScript(state)
@@ -8277,10 +8288,19 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         } else {
           const textarea = document.createElement('textarea');
           textarea.value = text;
+          textarea.setAttribute('readonly', '');
+          textarea.style.position = 'fixed';
+          textarea.style.top = '0';
+          textarea.style.left = '-9999px';
           document.body.appendChild(textarea);
+          textarea.focus();
           textarea.select();
-          document.execCommand('copy');
+          textarea.setSelectionRange(0, text.length);
+          const ok = document.execCommand('copy');
           textarea.remove();
+          if (!ok) {
+            throw new Error('execCommand copy returned false');
+          }
         }
         browserHelpCopyFeedback('Script copied to clipboard.', 'ok');
       } catch (error) {

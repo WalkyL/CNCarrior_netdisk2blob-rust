@@ -194,3 +194,12 @@
 - **验证**:本机 Edge CDP 加载改后文件——`selectValue='powershell'`、`preInitial='# Run this...'`(默认 PS)、`preCmd='REM ...'`(切 cmd)、`prePwsh='# ...'`(切 PS)、`shellNow='powershell'`;无 JS 错误。
 - **ADR-007 评审**:独立评审者核验 A-H 八项全通过,**APPROVE**(默认目标/显式选择保留/兜底正确/选项顺序/分支一致/非 windows 不受影响/语法 `node --check` exit 0/CMD 用户可接受)。门禁模型说明同前(本环境无 GLM-5.3/kimi-k3 @max 路由,已如实记录)。
 - **部署**:与生成按钮同次部署方式——scp 到 `.49` `/opt/ccbg/assets/admin/index.html` 热生效(main.rs 每请求读文件);用户浏览器 Ctrl+F5。CMD 用户需手动切「CMD」(第二位)保留兼容。
+
+### 2026-12-17(CDP 脚本生成器「IP 填了不管用」与「复制脚本键不管用」修复)
+
+- **用户报告**:生成器面板填「局域网主机/IP」`192.168.1.24` 后,CDP 地址徽章仍显示 endpoint 的 `192.168.1.36`(用户截图),且点「复制脚本」无反应。两者均非缓存问题(截图证明 `.49` admin 已是新版:默认 PowerShell + 生成/复制按钮在位)。
+- **排查**(CDP 实测):① host 输入框(8320)用 `onchange`(失焦才提交),用户填值后未失焦就点按钮时值未提交,徽章/脚本仍用 endpoint host;② `.49` 是 `http://192.168.1.49:61081` 非安全上下文,`navigator.clipboard` undefined → 走 `execCommand('copy')` fallback,但代码未检查返回值——本机 CDP(非安全上下文 `http://192.168.1.52:8899` + 真实鼠标手势点击)实测 `execCommand('copy')` 返回 **true**(复制实际成功),但若返回 `false` 会误报"已复制"且无错误提示;反馈元素 `#auth-capture-browser-help-feedback`(2484)在「生成启动脚本」卡片顶部,复制后可能未滚动到可见。
+- **变更**(`crates/gatewayd/assets/admin/index.html`,+10 −9,3 处):①新增 `flushBrowserHelpInput()`(对 `#auth-capture-browser-help-panel` 内 `document.activeElement` 调 `blur()`,触发 `onchange` 提交未失焦的 host/port),并在 `regenerateBrowserHelpScript()`/`copyBrowserHelpScript()` 开头调用;②`copyBrowserHelpScript` fallback:textarea 加 `readonly`/`fixed` 定位/`focus()`/`setSelectionRange(0,len)`,并检查 `document.execCommand('copy')` 返回值,`false` 时 `throw`→既有 catch→`browser.help.copy_failed` 警告反馈;③`browserHelpCopyFeedback()` 末尾加 `node.scrollIntoView({block:'nearest',behavior:'auto'})`,确保反馈滚动到可见。
+- **验证**:本机 Edge CDP(非安全上下文,真实 `Input.insertText` 输入 + 真实鼠标点击)——输入 `.24` 不 blur 点「生成脚本」→ 面板出现 `192.168.1.24`(host 提交生效);点「复制脚本」→ `execCommand('copy')` 返回 `true` + feedback「Script copied to clipboard.」。无 JS 错误。
+- **ADR-007 评审**:独立评审者核验 8 项全 PASS(目标不偏离 / flush 三重守卫不误 blur / 双 render 幂等无死循环 / 返回值检查+catch / scrollIntoView 最小滚动 / 内存无泄漏 / 无回归 / 翻译键齐备),**APPROVE**。门禁模型说明同前(本环境无 GLM-5.3/kimi-k3 @max 路由,已如实记录)。
+- **部署**:与生成按钮同方式——scp 到 `.49` `/opt/ccbg/assets/admin/index.html` 热生效(main.rs 每请求读文件);用户浏览器 Ctrl+F5。
