@@ -189,6 +189,11 @@ Copyright (c) 2026 walky
     .flash.warn { border-color: rgba(180, 83, 9, 0.28); background: rgba(255, 248, 235, 0.96); color: #8a5a12; }
     .flash.status-error,
     .flash.error { border-color: rgba(153, 27, 27, 0.24); background: rgba(253, 231, 231, 0.96); color: #991b1b; }
+    .admin-toast { position: fixed; right: 20px; bottom: 20px; z-index: 10000; max-width: 400px; padding: 12px 16px; border-radius: 12px; border: 1px solid transparent; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.18); font-size: 13px; font-weight: 600; line-height: 1.45; transition: opacity 0.25s ease, transform 0.25s ease; }
+    .admin-toast.ok { border-color: rgba(22, 101, 52, 0.3); background: #e9f5f0; color: #14514b; }
+    .admin-toast.warn { border-color: rgba(180, 83, 9, 0.3); background: #fff8eb; color: #8a5a12; }
+    .admin-toast.error { border-color: rgba(153, 27, 27, 0.3); background: #fdecec; color: #991b1b; }
+    .admin-toast-out { opacity: 0; transform: translateY(8px); }
     .hint { font-size: 14px; color: var(--muted); }
     .provider-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 14px; }
     .smb-runtime-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 10px; }
@@ -964,6 +969,9 @@ Copyright (c) 2026 walky
     .flash.warn { border-color: rgba(240, 190, 111, 0.34); background: rgba(56, 39, 18, 0.88); color:#f5d59b; }
     .flash.status-error,
     .flash.error { border-color: rgba(240, 140, 140, 0.34); background: rgba(61, 25, 28, 0.88); color:#f4b4b4; }
+    .admin-toast.ok { border-color: rgba(99, 211, 156, 0.4); background: rgba(16, 43, 33, 0.96); color: #9fe2be; }
+    .admin-toast.warn { border-color: rgba(240, 190, 111, 0.4); background: rgba(56, 39, 18, 0.96); color: #f5d59b; }
+    .admin-toast.error { border-color: rgba(240, 140, 140, 0.4); background: rgba(61, 25, 28, 0.96); color: #f4b4b4; }
     .limit-probe-log { background:#0c131d; border-color: var(--border); }
     .limit-probe-log-entry.ok { color:#9fe2be; }
     .limit-probe-log-entry.warn { color:#f5d59b; }
@@ -2434,7 +2442,9 @@ Copyright (c) 2026 walky
                 <button id="auth-capture-probe-preferred-browser-endpoint" class="secondary" type="button">探测首选端点</button>
                 <button id="auth-capture-probe-all-browser-endpoints" class="secondary" type="button">探测全部端点</button>
                 <button id="auth-capture-add-browser-endpoint" class="secondary" type="button">新增 CDP 端点</button>
+                <button id="save-auth-capture-policy-inline" class="primary" type="button">保存</button>
               </div>
+              <div id="auth-capture-browser-endpoint-status" class="flash status-ok"></div>
               <div id="auth-capture-browser-endpoint-probe-feedback" class="flash"></div>
               <div id="auth-capture-browser-endpoints-list" class="browser-endpoints-list"></div>
             </div>
@@ -2461,6 +2471,10 @@ Copyright (c) 2026 walky
               <span class="cdp-chip"><strong>Active list</strong><span id="auth-capture-cdp-current-endpoint">0 endpoints</span></span>
               <span class="cdp-chip"><strong>首选</strong><span id="auth-capture-cdp-current-selector">未设置</span></span>
               <span class="cdp-chip"><strong>超时</strong><span id="auth-capture-cdp-current-timeout">默认</span></span>
+              <span class="cdp-chip"><strong>CDP 存活</strong><span id="auth-capture-cdp-liveness" class="pill ready">未知</span></span>
+            </div>
+            <div class="actions" style="margin-top: 8px;">
+              <button id="auth-capture-cdp-retest-liveness" class="secondary" type="button">检测 CDP 存活</button>
             </div>
             <div class="cdp-note-block">
               <strong>推荐填写方式</strong>
@@ -4695,6 +4709,26 @@ Copyright (c) 2026 walky
         'browser.cdp.up': '上移',
         'browser.cdp.down': '下移',
         'browser.cdp.remove': '删除',
+        'browser.cdp.status.saving': '保存中…',
+        'browser.cdp.status.dirty': '有未保存的修改（%count% 个端点）',
+        'browser.cdp.status.saved': '已保存 · %count% 个端点',
+        'browser.cdp.save.dirty': '保存浏览器 / CDP 设置…',
+        'browser.cdp.save.idle': '保存浏览器 / CDP 设置',
+        'browser.cdp.save.ok': '浏览器 / CDP 设置已保存。',
+        'browser.cdp.save.failed': '保存失败：%error%',
+        'browser.cdp.liveness.checking': '正在检测 CDP 端点存活…',
+        'browser.cdp.liveness.none': '尚未配置 CDP 端点。请先在「浏览器 / CDP」中添加至少一个端点。',
+        'browser.cdp.liveness.down': '没有可用的 CDP 端点（探测不可达），登录辅助已置灰不可用。请先确认浏览器主机已启动并开放 CDP 端口。',
+        'browser.cdp.liveness.live': 'CDP 存活正常 · %live%/%total% 个端点在线',
+        'browser.cdp.liveness.unknown': '进入前先检测 CDP 存活…',
+        'browser.cdp.liveness.checking_chip': 'CDP 检测中…',
+        'browser.cdp.liveness.live_chip': 'CDP %live%/%total% 存活',
+        'browser.cdp.liveness.none_chip': 'CDP 未配置端点',
+        'browser.cdp.liveness.down_chip': 'CDP %live%/%total% 不可达',
+        'browser.cdp.liveness.checking_short': '检测中…',
+        'browser.cdp.liveness.live_short': '%live%/%total% 存活',
+        'browser.cdp.liveness.none_short': '无端点',
+        'browser.cdp.liveness.down_short': '全部不可达',
         'LLM': 'LLM',
         'Unicom': '联通',
         'Telecom': '电信',
@@ -5216,6 +5250,23 @@ Copyright (c) 2026 walky
     const POLICY_PROVIDER_IDS = ['unicom', 'telecom', 'mobile'];
     let authPromptState = new Map();
     let authCaptureBrowserEndpointsState = [];
+    // Auto-save state for the Browser / CDP policy. Structural changes (add /
+    // remove / reorder) and committed field edits (change / blur) persist
+    // automatically so a deleted endpoint does not reappear after a refresh and
+    // the operator always has a clear "saved" signal without hunting for a button.
+    let authCaptureBrowserPolicyDirty = false;
+    let authCaptureBrowserSaveTimer = null;
+    let authCaptureBrowserSaveInFlight = false;
+    // CDP liveness for the login-assist gates. 'down' hard-disables the assistant
+    // primary actions so the operator is told the browser host is unreachable.
+    let authCaptureCdpLiveness = {
+      status: 'unknown', // 'unknown' | 'checking' | 'live' | 'down'
+      liveCount: 0,
+      totalCount: 0,
+      checkedAt: 0,
+      detail: '',
+    };
+    const authCaptureCdpLivenessTtlMs = 15000;
     let authCaptureLlmEndpointsState = [];
     let browserHelpState = {
       endpointId: '',
@@ -7861,6 +7912,11 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
           void refreshGatewayWriteAheadLogStatus({ silent: true });
         }
       }
+      if (tabId === 'unicom' || tabId === 'telecom' || tabId === 'mobile') {
+        // Login assist requires a live CDP endpoint; probe liveness on entry so the
+        // gate reflects reality (grayed out when no browser host answers).
+        void refreshAuthCaptureCdpLiveness();
+      }
       if (tabId === 'objects') {
         if (!objectPlacementState.loaded && !objectPlacementState.loading) {
           void loadObjectPlacementProviders();
@@ -7909,6 +7965,20 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       }
       return endpointHost === adminClientIpState;
     }
+    function adminShowToast(message, tone) {
+      const existing = document.getElementById('admin-toast');
+      if (existing) {
+        existing.remove();
+      }
+      const toast = document.createElement('div');
+      toast.id = 'admin-toast';
+      toast.className = `admin-toast ${tone === 'ok' ? 'ok' : (tone === 'warn' ? 'warn' : 'error')}`;
+      toast.setAttribute('role', 'status');
+      toast.textContent = localizeUiMessage(message);
+      document.body.appendChild(toast);
+      setTimeout(() => { if (toast.isConnected) { toast.classList.add('admin-toast-out'); } }, 2600);
+      setTimeout(() => { toast.remove(); }, 3300);
+    }
     function browserHelpCopyFeedback(message, tone) {
       const node = document.getElementById('auth-capture-browser-help-feedback');
       if (!node) {
@@ -7917,6 +7987,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       node.textContent = localizeUiMessage(message);
       node.className = tone === 'ok' ? 'flash status-ok' : 'flash status-warn';
       node.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+      adminShowToast(message, tone);
     }
     function authCaptureBrowserEndpointPreferredOrder() {
       return authCaptureBrowserEndpointsState
@@ -8387,7 +8458,12 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         : buildBrowserHelpPrimaryScript(state);
       try {
         if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text);
+          // Bounded so the operator always gets feedback even if the browser
+          // never grants clipboard focus (rare, but it must never hang silently).
+          await Promise.race([
+            navigator.clipboard.writeText(text),
+            new Promise((_resolve, reject) => setTimeout(() => reject(new Error('clipboard write timed out')), 1500)),
+          ]);
         } else {
           const textarea = document.createElement('textarea');
           textarea.value = text;
@@ -8477,7 +8553,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             <span class="cdp-chip"><strong>${escapeHtml(tr('OS', {}, 'OS'))}</strong>${escapeHtml(renderBrowserHelpOsName(state.os))}</span>
           </div>
           <div class="cdp-script-run-note">${escapeHtml(runNote)}</div>
-          <div class="cdp-script-help" style="margin-top:6px;">${escapeHtml(tr('CDP help template build', {}, 'CDP help template build'))}: <span class="mono">2026-12-17-csp-manualfix</span></div>
+          <div class="cdp-script-help" style="margin-top:6px;">${escapeHtml(tr('CDP help template build', {}, 'CDP help template build'))}: <span class="mono">2026-12-18-cdp-liveness-saves</span></div>
           <div class="cdp-script-section">
             <div class="cdp-script-section-head">
               <div>
@@ -8536,12 +8612,14 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       syncAuthCapturePanelHints();
       ensureBrowserHelpState(true);
       renderBrowserHelpPanel();
+      markAuthCaptureBrowserPolicyDirty();
+      scheduleAuthCaptureBrowserPolicySave(250);
     }
     function addAuthCaptureLlmEndpoint() {
       authCaptureLlmEndpointsState.push(normalizeLlmEndpointEntry({}, authCaptureLlmEndpointsState.length));
       renderAuthCaptureLlmEndpoints();
     }
-    function updateAuthCaptureBrowserEndpoint(index, key, value) {
+    function updateAuthCaptureBrowserEndpoint(index, key, value, commit = false) {
       const entry = authCaptureBrowserEndpointsState[index];
       if (!entry) {
         return;
@@ -8555,6 +8633,14 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       }
       syncAuthCapturePanelHints();
       renderBrowserHelpPanel();
+      // commit=false is per-keystroke input: keep the panel responsive, but only a
+      // committed edit (change / blur) triggers a persistence round-trip.
+      if (commit) {
+        markAuthCaptureBrowserPolicyDirty();
+        scheduleAuthCaptureBrowserPolicySave(700);
+      } else {
+        markAuthCaptureBrowserPolicyDirty();
+      }
     }
     function updateAuthCaptureLlmEndpoint(index, key, value) {
       const entry = authCaptureLlmEndpointsState[index];
@@ -8582,6 +8668,8 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       syncAuthCapturePanelHints();
       ensureBrowserHelpState(true);
       renderBrowserHelpPanel();
+      markAuthCaptureBrowserPolicyDirty();
+      scheduleAuthCaptureBrowserPolicySave(250);
     }
     function moveAuthCaptureLlmEndpoint(index, offset) {
       const nextIndex = index + offset;
@@ -8598,10 +8686,187 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       syncAuthCapturePanelHints();
       ensureBrowserHelpState(true);
       renderBrowserHelpPanel();
+      markAuthCaptureBrowserPolicyDirty();
+      scheduleAuthCaptureBrowserPolicySave(250);
     }
     function removeAuthCaptureLlmEndpoint(index) {
       authCaptureLlmEndpointsState.splice(index, 1);
       renderAuthCaptureLlmEndpoints();
+    }
+    function authCaptureBrowserEndpointStatusText() {
+      const count = authCaptureBrowserEndpointsState.filter(entry => String(entry.endpoint_url || '').trim()).length;
+      if (authCaptureBrowserSaveInFlight) {
+        return tr('browser.cdp.status.saving', {}, 'Saving…');
+      }
+      if (authCaptureBrowserPolicyDirty) {
+        return tr('browser.cdp.status.dirty', {}, `Unsaved changes (${count} endpoints)`);
+      }
+      return tr('browser.cdp.status.saved', { count }, `Saved · ${count} endpoints`);
+    }
+    function renderAuthCaptureBrowserEndpointStatus() {
+      const node = document.getElementById('auth-capture-browser-endpoint-status');
+      if (!node) {
+        return;
+      }
+      node.textContent = localizeUiMessage(authCaptureBrowserEndpointStatusText());
+      node.className = authCaptureBrowserPolicyDirty || authCaptureBrowserSaveInFlight ? 'flash status-warn' : 'flash status-ok';
+      const saveButton = document.getElementById('save-auth-capture-policy');
+      if (saveButton) {
+        saveButton.textContent = authCaptureBrowserPolicyDirty || authCaptureBrowserSaveInFlight
+          ? tr('browser.cdp.save.dirty', {}, 'Save Browser / CDP settings…')
+          : tr('browser.cdp.save.idle', {}, 'Save Browser / CDP settings');
+      }
+    }
+    function markAuthCaptureBrowserPolicyDirty() {
+      authCaptureBrowserPolicyDirty = true;
+      renderAuthCaptureBrowserEndpointStatus();
+    }
+    function scheduleAuthCaptureBrowserPolicySave(delayMs) {
+      if (authCaptureBrowserSaveTimer) {
+        clearTimeout(authCaptureBrowserSaveTimer);
+      }
+      authCaptureBrowserSaveTimer = setTimeout(() => {
+        authCaptureBrowserSaveTimer = null;
+        void saveAuthCaptureBrowserPolicyAuto();
+      }, delayMs ?? 700);
+    }
+    async function saveAuthCaptureBrowserPolicyAuto() {
+      if (!authCaptureBrowserPolicyDirty || authCaptureBrowserSaveInFlight) {
+        return;
+      }
+      authCaptureBrowserSaveInFlight = true;
+      renderAuthCaptureBrowserEndpointStatus();
+      try {
+        await saveAuthCapturePolicy();
+        authCaptureBrowserPolicyDirty = false;
+      } catch (error) {
+        adminShowToast(tr('browser.cdp.save.failed', { error: String(error?.message || error) }, `Save failed: ${error?.message || error}`), 'warn');
+      } finally {
+        authCaptureBrowserSaveInFlight = false;
+        renderAuthCaptureBrowserEndpointStatus();
+      }
+    }
+    function authCaptureCdpLivenessAllowsStart() {
+      // Only hard-disable when we positively know every reachable endpoint is down;
+      // 'unknown' / 'checking' stay enabled so the panel never flashes off then on.
+      return authCaptureCdpLiveness.status !== 'down';
+    }
+    function authCaptureCdpLivenessNote() {
+      const liveness = authCaptureCdpLiveness;
+      if (liveness.status === 'checking') {
+        return tr('browser.cdp.liveness.checking', {}, 'Checking CDP endpoint liveness…');
+      }
+      if (liveness.status === 'down') {
+        if (liveness.totalCount === 0) {
+          return tr('browser.cdp.liveness.none', {}, 'No CDP endpoint is configured yet. Add one in Browser / CDP first.');
+        }
+        return tr('browser.cdp.liveness.down', {}, 'No CDP endpoint is reachable. Login assist is disabled until a browser host answers its CDP port.');
+      }
+      if (liveness.status === 'live') {
+        return tr('browser.cdp.liveness.live', { live: liveness.liveCount, total: liveness.totalCount }, `CDP liveness OK · ${liveness.liveCount}/${liveness.totalCount} endpoints alive`);
+      }
+      return tr('browser.cdp.liveness.unknown', {}, 'Checking CDP liveness before starting…');
+    }
+    function authCaptureCdpLivenessChipMarkup() {
+      const liveness = authCaptureCdpLiveness;
+      const tone = liveness.status === 'live' ? 'complete' : 'pending';
+      let label;
+      if (liveness.status === 'checking') {
+        label = tr('browser.cdp.liveness.checking_chip', {}, 'CDP 检测中…');
+      } else if (liveness.status === 'live') {
+        label = tr('browser.cdp.liveness.live_chip', { live: liveness.liveCount, total: liveness.totalCount }, `CDP ${liveness.liveCount}/${liveness.totalCount} 存活`);
+      } else if (liveness.status === 'unknown' || liveness.totalCount === 0) {
+        label = tr('browser.cdp.liveness.none_chip', {}, 'CDP 未配置端点');
+      } else {
+        label = tr('browser.cdp.liveness.down_chip', {}, `CDP ${liveness.liveCount}/${liveness.totalCount} 不可达`);
+      }
+      return `<span class="pill ${tone}" style="margin-left:8px;white-space:nowrap;">${escapeHtml(localizeUiMessage(label))}</span>`;
+    }
+    function renderAuthCaptureCdpLivenessBadges() {
+      const liveness = authCaptureCdpLiveness;
+      const statusLine = document.getElementById('auth-capture-cdp-liveness');
+      if (statusLine) {
+        const label = liveness.status === 'live'
+          ? tr('browser.cdp.liveness.live_short', { live: liveness.liveCount, total: liveness.totalCount }, `${liveness.liveCount}/${liveness.totalCount} alive`)
+          : (liveness.status === 'checking'
+            ? tr('browser.cdp.liveness.checking_short', {}, 'checking…')
+            : (liveness.totalCount === 0
+              ? tr('browser.cdp.liveness.none_short', {}, 'no endpoint')
+              : tr('browser.cdp.liveness.down_short', {}, 'all unreachable')));
+        statusLine.textContent = localizeUiMessage(label);
+        statusLine.className = `pill ${liveness.status === 'live' ? 'complete' : 'pending'}`;
+      }
+    }
+    function renderActiveLoginAssistPanel() {
+      // The launcher shows a CDP liveness note + chip next to its Start button, so any
+      // liveness change must re-render whichever login-assist tab is open.
+      if (activeAdminTab === 'unicom') {
+        renderUnicomAuthAssistant();
+      } else if (activeAdminTab === 'telecom') {
+        renderTelecomAuthAssistant();
+      } else if (activeAdminTab === 'mobile') {
+        renderMobileAuthAssistant();
+      }
+    }
+    async function refreshAuthCaptureCdpLiveness({ force = false } = {}) {
+      const now = Date.now();
+      if (!force && authCaptureCdpLiveness.status === 'checking') {
+        return;
+      }
+      if (!force && (now - authCaptureCdpLiveness.checkedAt) < authCaptureCdpLivenessTtlMs) {
+        return;
+      }
+      const endpoints = authCaptureBrowserEndpointsState.filter(entry => entry.enabled !== false && String(entry.endpoint_url || '').trim());
+      const total = endpoints.length;
+      if (!total) {
+        authCaptureCdpLiveness = { status: 'down', liveCount: 0, totalCount: 0, checkedAt: now, detail: 'no_enabled_endpoint' };
+        renderAuthCaptureCdpLivenessBadges();
+        renderActiveLoginAssistPanel();
+        return;
+      }
+      authCaptureCdpLiveness = { status: 'checking', liveCount: 0, totalCount: total, checkedAt: now, detail: '' };
+      renderAuthCaptureCdpLivenessBadges();
+      renderActiveLoginAssistPanel();
+      let live = 0;
+      for (let index = 0; index < endpoints.length; index++) {
+        const entry = endpoints[index];
+        const stateIndex = authCaptureBrowserEndpointsState.indexOf(entry);
+        try {
+          const payload = await fetchJson('/api/browser-cdp/probe', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              id: entry.id || authCaptureBrowserEndpointId(index),
+              endpoint_url: entry.endpoint_url || '',
+              target_selector: entry.target_selector || '',
+              target_timeout_ms: entry.target_timeout_ms || null,
+            }),
+          });
+          if (payload?.ok) {
+            live++;
+          }
+          if (stateIndex >= 0) {
+            authCaptureBrowserEndpointsState[stateIndex].probe_result = payload;
+            authCaptureBrowserEndpointsState[stateIndex].probe_loading = false;
+          }
+        } catch (error) {
+          if (stateIndex >= 0) {
+            authCaptureBrowserEndpointsState[stateIndex].probe_result = { ok: false, summary: error.message, details: [] };
+            authCaptureBrowserEndpointsState[stateIndex].probe_loading = false;
+          }
+        }
+      }
+      authCaptureCdpLiveness = {
+        status: live > 0 ? 'live' : 'down',
+        liveCount: live,
+        totalCount: total,
+        checkedAt: Date.now(),
+        detail: live > 0 ? '' : 'all_unreachable',
+      };
+      renderAuthCaptureCdpLivenessBadges();
+      renderAuthCaptureBrowserEndpoints();
+      renderBrowserHelpPanel();
+      renderActiveLoginAssistPanel();
     }
     function collectAuthCaptureBrowserEndpointsPayload() {
       return authCaptureBrowserEndpointsState
@@ -10207,6 +10472,16 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       ].join('\n');
       document.getElementById('auth-capture-summary').textContent = summary;
       syncAuthCapturePanelHints();
+      renderAuthCaptureBrowserEndpointStatus();
+      renderAuthCaptureCdpLivenessBadges();
+      // If the operator landed on a login-assist tab before the policy loaded, the
+      // initial gate saw an empty endpoint list; re-check now that it is populated.
+      const enabledNow = authCaptureBrowserEndpointsState.filter(entry => entry.enabled !== false && String(entry.endpoint_url || '').trim()).length;
+      if ((activeAdminTab === 'unicom' || activeAdminTab === 'telecom' || activeAdminTab === 'mobile')
+        && enabledNow !== authCaptureCdpLiveness.totalCount
+        && authCaptureCdpLiveness.status !== 'checking') {
+        void refreshAuthCaptureCdpLiveness();
+      }
     }
     function authPromptInputType(kind) {
       if (kind === 'password') {
@@ -13056,7 +13331,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             ? resumeSubmitFlowId
             : requestCodeFlowId))
       ).trim();
-      const canStart = !!endpoint?.endpoint_url;
+      const canStart = !!endpoint?.endpoint_url && authCaptureCdpLivenessAllowsStart();
       const endpointLabel = browserFlowSessionEndpointLabel(session, endpoint);
       const isBusy = unicomAuthAssistantState.loading === true;
       const startDisabled = canStart && !isBusy ? '' : 'disabled';
@@ -13212,7 +13487,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
                 <div class="unicom-assistant-summary-line">${escapeHtml(tr('assistant.unicom.otp_help', {}, 'When the OTP arrives, paste it into SMS Code above, then click Resume With SMS Code. If the carrier asks for captcha or another field, it appears below in this same panel.'))}</div>
                 <div class="provider-note">${canStart
                   ? tr('assistant.unicom.start_help', {}, 'Use Start SMS Login + Validate to request the code from the live carrier page. Use Refresh Session if the page already moved and you want the assistant state to catch up.')
-                  : tr('auth.unicom.feedback.no_cdp', {}, 'Configure at least one enabled CDP endpoint in Browser / CDP before using the Unicom login assistant.')}</div>
+                  : authCaptureCdpLivenessNote()}${authCaptureCdpLivenessChipMarkup()}</div>
                 ${promptCardsMarkup}
               </section>
               <section class="unicom-assistant-section">
@@ -13325,6 +13600,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             </label>
           </div>
           ${launcherActionMarkup}
+          <div class="provider-note">${canStart ? '' : authCaptureCdpLivenessNote()}${authCaptureCdpLivenessChipMarkup()}</div>
           <div class="unicom-assistant-launcher-meta">
             <div class="provider-note">${escapeHtml(tr('Preferred CDP endpoint:', {}, 'Preferred CDP endpoint:'))} <span class="mono">${escapeHtml(endpointLabel)}</span></div>
             ${endpointSelectorMarkup}
@@ -13701,7 +13977,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       });
       const validationSummary = formatTelecomValidationSummary(runtime, { secondValidationVisible });
       const runtimeSnapshot = telecomRuntimeSnapshotForDisplay(runtime);
-      const canStart = !!endpoint?.endpoint_url;
+      const canStart = !!endpoint?.endpoint_url && authCaptureCdpLivenessAllowsStart();
       const endpointLabel = endpoint?.label || endpoint?.endpoint_url || 'not configured';
       const isBusy = telecomAuthAssistantState.loading === true;
       const startDisabled = canStart && !isBusy ? '' : 'disabled';
@@ -13838,7 +14114,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
                 <div class="unicom-assistant-summary-line">${escapeHtml(tr('When the OTP arrives, paste it into SMS Code above, then click Resume With SMS Code.', {}, 'When the OTP arrives, paste it into SMS Code above, then click Resume With SMS Code.'))}</div>
                 <div class="provider-note">${canStart
                   ? tr('telecom.assistant.request_code.help', { hint: targetHint }, `Use Start SMS Login + Validate to request the code from the live Telecom page. Use Refresh Session if the page already moved and you want the assistant state to catch up. ${targetHint}`)
-                  : tr('auth.telecom.feedback.no_cdp', {}, 'Configure at least one enabled CDP endpoint in Browser / CDP before using the Telecom login assistant.')}</div>
+                  : authCaptureCdpLivenessNote()}${authCaptureCdpLivenessChipMarkup()}</div>
               </section>
               <section class="unicom-assistant-section">
                 <div class="unicom-assistant-section-head">
@@ -14000,6 +14276,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             <button class="secondary" type="button" data-telecom-auth-action="probe-upload-surface" ${probeDisabled}>${escapeHtml(probeLabel)}</button>
             <button class="secondary" type="button" data-telecom-auth-action="repair-flow" data-browser-flow-repair-flow="${escapeHtmlAttr(activeFlowId)}" ${repairDisabled}>${escapeHtml(repairLabel)}</button>
           </div>
+          <div class="provider-note">${canStart ? '' : authCaptureCdpLivenessNote()}${authCaptureCdpLivenessChipMarkup()}</div>
           <div class="unicom-assistant-launcher-meta">
             <div class="provider-note">${escapeHtml(tr('Preferred CDP endpoint:', {}, 'Preferred CDP endpoint:'))} <span class="mono">${escapeHtml(endpointLabel)}</span></div>
             ${endpointSelectorMarkup}
@@ -16086,7 +16363,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             ? resumeSubmitFlowId
             : requestCodeFlowId))
       ).trim();
-      const canStart = !!endpoint?.endpoint_url;
+      const canStart = !!endpoint?.endpoint_url && authCaptureCdpLivenessAllowsStart();
       const isBusy = mobileAuthAssistantState.loading === true;
       const startDisabled = canStart && !isBusy ? '' : 'disabled';
       const resumeDisabled = canStart && !isBusy ? '' : 'disabled';
@@ -16221,7 +16498,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
                 <div class="unicom-assistant-summary-line">${escapeHtml(tr('assistant.mobile.start_help', {}, 'If the browser is already logged in, Start SMS Login + Guide skips the login flow and captures the live session directly. If the page is logged out, it moves the CDP page onto the Mobile login entry, requests the SMS code, and keeps all follow-up work anchored to this window.'))}</div>
                 <div class="provider-note">${canStart
                   ? tr('assistant.mobile.resume_help', {}, 'After the SMS arrives, paste it into this same panel and click Resume With SMS Code. If the live page needs slider verification or another manual step, complete that step there first, then continue here.')
-                  : tr('auth.mobile.feedback.no_cdp', {}, 'Configure at least one enabled CDP endpoint in Browser / CDP before using the Mobile login assistant.')}</div>
+                  : authCaptureCdpLivenessNote()}${authCaptureCdpLivenessChipMarkup()}</div>
               </section>
               <section class="unicom-assistant-section">
                 <div class="unicom-assistant-section-head">
@@ -16355,6 +16632,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             <button class="secondary" type="button" data-mobile-auth-action="probe-upload-surface" ${probeDisabled}>${escapeHtml(probeLabel)}</button>
             <button class="secondary" type="button" data-mobile-auth-action="repair-flow" data-browser-flow-repair-flow="${escapeHtmlAttr(activeFlowId)}" ${repairDisabled}>${escapeHtml(repairLabel)}</button>
           </div>
+          <div class="provider-note">${canStart ? '' : authCaptureCdpLivenessNote()}${authCaptureCdpLivenessChipMarkup()}</div>
           <div class="unicom-assistant-launcher-meta">
             <div class="provider-note">${escapeHtml(tr('Preferred CDP endpoint:', {}, 'Preferred CDP endpoint:'))} <span class="mono">${escapeHtml(endpointLabel)}</span></div>
             ${endpointSelectorMarkup}
@@ -20317,6 +20595,19 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
     document.getElementById('auth-capture-probe-preferred-browser-endpoint').addEventListener('click', probePreferredAuthCaptureBrowserEndpoint);
     document.getElementById('auth-capture-probe-all-browser-endpoints').addEventListener('click', probeAllAuthCaptureBrowserEndpoints);
     document.getElementById('auth-capture-add-browser-endpoint').addEventListener('click', addAuthCaptureBrowserEndpoint);
+    document.getElementById('save-auth-capture-policy-inline').addEventListener('click', async () => {
+      try {
+        await saveAuthCapturePolicy();
+        authCaptureBrowserPolicyDirty = false;
+        renderAuthCaptureBrowserEndpointStatus();
+        adminShowToast(tr('browser.cdp.save.ok', {}, 'Browser / CDP settings saved.'), 'ok');
+      } catch (error) {
+        adminShowToast(tr('browser.cdp.save.failed', { error: String(error?.message || error) }, `Save failed: ${error?.message || error}`), 'warn');
+      }
+    });
+    document.getElementById('auth-capture-cdp-retest-liveness').addEventListener('click', () => {
+      void refreshAuthCaptureCdpLiveness({ force: true });
+    });
     document.getElementById('auth-capture-browser-endpoints-list').addEventListener('input', event => {
       const field = event.target.closest('[data-browser-endpoint-field]');
       if (!field) {
@@ -20325,7 +20616,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       const index = Number(field.dataset.browserEndpointField);
       const key = field.dataset.browserEndpointKey;
       const value = key === 'enabled' ? field.value === 'true' : field.value;
-      updateAuthCaptureBrowserEndpoint(index, key, value);
+      updateAuthCaptureBrowserEndpoint(index, key, value, false);
     });
     document.getElementById('auth-capture-browser-endpoints-list').addEventListener('change', event => {
       const field = event.target.closest('[data-browser-endpoint-field]');
@@ -20333,7 +20624,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         const index = Number(field.dataset.browserEndpointField);
         const key = field.dataset.browserEndpointKey;
         const value = key === 'enabled' ? field.value === 'true' : field.value;
-        updateAuthCaptureBrowserEndpoint(index, key, value);
+        updateAuthCaptureBrowserEndpoint(index, key, value, true);
         return;
       }
       const moveButton = event.target.closest('button[data-browser-endpoint-move]');
