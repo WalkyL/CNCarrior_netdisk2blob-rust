@@ -15107,6 +15107,18 @@ async fn admin_index(State(state): State<AppState>) -> Response {
             .expect("strict-transport-security should be a valid header value"),
     );
 
+    // The admin document is an inlined single-file SPA whose script is baked into
+    // the HTML, and deploys update the template on disk. Without an explicit cache
+    // policy a browser may keep serving a stale copy of the generator JS (the
+    // recurring "the fix doesn't show up" symptom), so force revalidation on every
+    // navigation of the admin document.
+    headers.insert(
+        "cache-control",
+        "no-cache"
+            .parse()
+            .expect("cache-control should be a valid header value"),
+    );
+
     response
 }
 
