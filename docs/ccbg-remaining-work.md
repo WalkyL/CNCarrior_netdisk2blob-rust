@@ -213,3 +213,12 @@
 - **ADR-007 评审**:独立评审者**APPROVE**,结论「状态机逐场景推演正确(首载/未触碰+刷新/显式+刷新/端点下拉切换/清空字段),live 预览节点定位唯一且 `textContent` XSS 安全,生成/复制 flush 流程无回归,变更最小高内聚」;3 条非阻塞说明(version 无 touched 故刷新仍重置——非本次报告字段且前行为不变;清空聚焦字段时预览短暂显示默认值、blur 即同步;端点被移除致下拉换端点时显式 host 保留——为「显式编辑存活刷新」的既定取舍,可在下拉重选恢复)。**门禁说明**:本环境无 GLM-5.3/kimi-k3 @max 路由(`list_subagent_models` 仅 `tavoryx/sensenova-6.8-flash-lite`),本次评审用可用模型并如实记录;如需 @max 双审可在具备 GLM/kimi 路由的环境补做。
 - **部署**:与前述同方式——scp 到 `.49` `/opt/ccbg/assets/admin/index.html`(md5 本地/远端均 `bb919132154f714e8c18fbc33914f571`,文件 1,336,617 B)热生效(main.rs 每请求读文件);备份 `index.html.bak-pre-hostlivefix-20261217`;用户浏览器 Ctrl+F5。
 - **数据面提示(非本次代码)**:`.49 → 192.168.1.24:9222` 连通仍为 `Connection reset`,根因 `.24` 未建防火墙规则 `CCBG CDP 9222`(需管理员在该主机跑 `setup-cdp-browser-host.ps1 -HostIp 192.168.1.24 -Port 9222`)。
+
+### 2026-12-17(「还是不管用」排查:`.49` 已服务新模板,浏览器缓存旧页)
+
+- **用户复测仍报「还是不管用」**(输入 `.24`、胶囊仍 `.36`)。**关键判定**:新代码 `04be3a3` 中胶囊(8372 `cdpUrl = http://${state.host}:${state.port}`)与输入框(8382 `value=escapeHtmlAttr(state.host)`)派生自**同一** `state.host`、同一 render —— **输入框 `.24` 与胶囊 `.36` 同屏在新代码下逻辑不可能**,必是浏览器运行的仍是旧版 JS(`feebd14`/更早)。
+- **服务端核实(逐层)**:`.49` gateway 进程 pid 194777、exe `/opt/ccbg/bin/gatewayd`、cwd `/var/lib/ccbg`、运行用户 `ccbg`;`admin_index_template_candidates()`(main.rs:14987)候选 1 `bin_dir/assets/admin/index.html`=`/opt/ccbg/bin/assets/admin/index.html`(**不存在**)、候选 2 `/opt/ccbg/assets/admin/index.html`(**存在**,md5 `bb919132154f714e8c18fbc33914f571` = 本地 `04be3a3`,含 `updateBrowserHelpFieldLive` 标记)、候选 3/4(cwd 相对 `/var/lib/ccbg/...`,均不存在);`ccbg` 用户可读该文件;无 `CCBG_ADMIN_INDEX_TEMPLATE[_FILE]` 环境覆盖;无「failed to read admin template」日志。**结论:`.49` 每请求 `fs::read_to_string` 读的就是修复后的 `04be3a3`**。
+- **用户确认地址栏** = `http://192.168.1.49:61081`(即 `.49`)→ **服务器正确,用户浏览器持有旧页**(admin 响应此前无 `Cache-Control`,浏览器可长期缓存该内联 SPA)。
+- **根治加固**(`crates/gatewayd/src/main.rs`):admin 响应新增 `Cache-Control: no-cache`(`c4b38df`)——每次导航都重新校验并取磁盘模板,杜绝「部署后仍看到旧 JS」复现;`cargo check -p gatewayd --offline` 通过(exit 0)。**随下次 gatewayd Linux 构建部署生效**;当前 `.49` 已服务磁盘模板(不受此头影响)。
+- **用户侧即时动作**:在 `http://192.168.1.49:61081` **硬刷新 `Ctrl+Shift+R`**(普通 F5 可能复用缓存文档)或**无痕窗口**打开并重新登录;验证加载版本:DevTools 控制台执行 `typeof updateBrowserHelpFieldLive` —— `"function"`=新版(`04be3a3`)已加载,`"undefined"`=仍旧版(需硬刷新)。
+- **说明**:非假设缓存——已用「同 render 同 state 派生不可能出现输入/胶囊不一致」+「逐层服务端模板解析核实」双证排除服务端问题;用户硬刷新后即可复测 `.24` 跟随。
