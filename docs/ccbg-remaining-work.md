@@ -222,3 +222,13 @@
 - **根治加固**(`crates/gatewayd/src/main.rs`):admin 响应新增 `Cache-Control: no-cache`(`c4b38df`)——每次导航都重新校验并取磁盘模板,杜绝「部署后仍看到旧 JS」复现;`cargo check -p gatewayd --offline` 通过(exit 0)。**随下次 gatewayd Linux 构建部署生效**;当前 `.49` 已服务磁盘模板(不受此头影响)。
 - **用户侧即时动作**:在 `http://192.168.1.49:61081` **硬刷新 `Ctrl+Shift+R`**(普通 F5 可能复用缓存文档)或**无痕窗口**打开并重新登录;验证加载版本:DevTools 控制台执行 `typeof updateBrowserHelpFieldLive` —— `"function"`=新版(`04be3a3`)已加载,`"undefined"`=仍旧版(需硬刷新)。
 - **说明**:非假设缓存——已用「同 render 同 state 派生不可能出现输入/胶囊不一致」+「逐层服务端模板解析核实」双证排除服务端问题;用户硬刷新后即可复测 `.24` 跟随。
+
+### 2026-12-17(真正根因:gateway CSP 屏蔽内联 on* 处理器 → 面板交互全失效)
+
+- **用户再报「无痕窗口里还是一样的」**并附新截图:可见 **`CDP help template build: 2026-12-17-livehost-04be3a3`**(构建戳)→ **新版 JS 确实已加载**;但输入 `.24`、胶囊仍 `.36`、脚本/验证仍 `.36`,且端点下拉=「未选择端点」。**这推翻「浏览器缓存旧 JS」结论**——新版已加载仍不同步,是 `04be3a3` 自身有真实缺陷。
+- **根因(实证)**:`.49` 的 admin 响应携带 CSP `script-src 'self' 'nonce-…'`(**无** `'unsafe-inline'`,见 main.rs `admin_index` 的 `Content-Security-Policy`)。CSP3 规定**无 `unsafe-inline`/`unsafe-hashes` 时,所有内联 `onclick`/`oninput`/`onchange` 事件处理器一律被屏蔽**。CDP 帮助面板的全部交互(host/port/version 输入、endpoint/OS/browser/shell 下拉、Generate/Copy 按钮)与 SMB FUSE 指引的 2 个复制按钮都用了内联 `on*`(全文件共 12 处)→ **在 gatewayd 服务下点击/输入全部静默失效**;而 admin 其余交互走 `addEventListener`(`bind()` 20048+),故登录/tab 切换正常。**此前本地 CDP 验证通过是假象**:静态文件服务器(8899/8901 无 CSP)不屏蔽内联处理器。
+- **实证复现**(`D:\UserTemp\r2\csp_test_server.py` 以 gateway 精确 CSP 服务模板 + `cdp_csp_repro.mjs`):在 CSP 下输入 `.24` → 胶囊/脚本**保持 `.36`**(= 用户截图);真实点击 Generate → 处理器**未执行**;无 CSP(8899)→ 正常跟随。
+- **修复**(`crates/gatewayd/assets/admin/index.html`,提交 `b67e326`):去掉 12 处内联 `on*`,改为 `data-brh-field`/`data-brh-action`/`data-smbrt-copy` 属性 + `renderBrowserHelpPanel()` 末尾 `bindBrowserHelpPanelEvents(panel)` 与 SMB 指引插入后 `addEventListener` 绑定(CSP 允许)。构建戳更新为 `2026-12-17-csp-addlistener`。
+- **验证(在 gateway 精确 CSP 下)**:输入 `.24` → 胶囊/主脚本/验证脚本**即时** `.24`;真实点击 Generate → 面板重渲染(按钮节点更换)且保持 `.24`;`copyBrowserHelpScript('primary')`/copy-verify 按钮 → 剪贴板得到 `.24` 命令;原端点切换回归(`cdp_verify_host_fix.mjs`)A/B 全过;全文件内联 `on*` 残留 = 0。
+- **部署**:`.49` `/opt/ccbg/assets/admin/index.html` = 本地 md5 `f6e94a2fc7780d5f281ed052a9bef775`(双端一致,1,339,081 B),备份 `.bak-pre-csp-addlistener-20261217`;每请求读磁盘 → 热生效,无需重启。
+- **经验教训(纳入 ADR-007)**:CSP 屏蔽内联处理器是「本地静态验证通过、真实服务失败」的典型来源——**验证必须携带与生产一致的 CSP**,不能只测静态文件。
