@@ -232,3 +232,11 @@
 - **验证(在 gateway 精确 CSP 下)**:输入 `.24` → 胶囊/主脚本/验证脚本**即时** `.24`;真实点击 Generate → 面板重渲染(按钮节点更换)且保持 `.24`;`copyBrowserHelpScript('primary')`/copy-verify 按钮 → 剪贴板得到 `.24` 命令;原端点切换回归(`cdp_verify_host_fix.mjs`)A/B 全过;全文件内联 `on*` 残留 = 0。
 - **部署**:`.49` `/opt/ccbg/assets/admin/index.html` = 本地 md5 `f6e94a2fc7780d5f281ed052a9bef775`(双端一致,1,339,081 B),备份 `.bak-pre-csp-addlistener-20261217`;每请求读磁盘 → 热生效,无需重启。
 - **经验教训(纳入 ADR-007)**:CSP 屏蔽内联处理器是「本地静态验证通过、真实服务失败」的典型来源——**验证必须携带与生产一致的 CSP**,不能只测静态文件。
+
+### 2026-12-17(「选不到手动填写」:端点下拉被回填为 endpoints[0])
+
+- **用户反馈**:CSP 修复后交互已可用,但「Target CDP Endpoint」下拉里**选不到「手动填写」**(`未选择端点，请手动填写主机地址`,option `value=""`)。
+- **根因(实证)**:`browserHelpSelectedEndpoint()`(index.html ~7971)在 `endpointId` 为空时 `return endpoints[0] || null` → 选「手动填写」后 `updateBrowserHelpField('endpointId','')` 置空 → `ensureBrowserHelpState(true)` 又用 `browserHelpSelectedEndpoint()` 回读并**回填为 endpoints[0]**(`endpoint?.id || ''`)→ 下拉永远跳回第一个端点。**只要列表里存在端点,手动模式就选不进去**;空列表时该 option 是唯一项且已选中,「选」也是空动作。复现脚本 `D:\UserTemp\r2\cdp_csp_manual.mjs`:注入 `ep-36/ep-40` 后选择 `value=""` → `selValue` 仍为 `ep-36`。
+- **修复**(提交 `5f4ba8d`):`browserHelpState` 新增 `endpointIdTouched`。①`browserHelpSelectedEndpoint()`:id 为空且 `endpointIdTouched=true` → 返回 `null`(尊重手动);首次渲染(`touched=false`)仍自动选 `endpoints[0]`;id 失效(端点被删)才回退 `endpoints[0]`。②`updateBrowserHelpField('endpointId', …)` 置 `endpointIdTouched=true`;**仅当选中真实端点**时清 `hostOverrideTouched/portOverrideTouched`(载入该端点地址),选「手动填写」则**保留已输入的 host/port**(不再跳回 `.36` 兜底)。
+- **验证(gateway 精确 CSP 下)**:选「手动填写」→ 该项打 `*` 保持选中,随后输入 `.24` → 胶囊/主脚本/验证脚本即时 `.24`,下拉仍为手动;端点切换回归(`cdp_verify_host_fix.mjs`)A/B 全过;输入/Generate/Copy CSP 用例全过;浏览器控制台无报错。
+- **部署**:`.49` md5 = 本地 `613f9867c2400c2a9f44d1efb821d2b4`(1,339,937 B),备份 `.bak-pre-manual-option-20261217`;热生效。构建戳仍为 `2026-12-17-csp-addlistener`(如需区分可再改戳)。
