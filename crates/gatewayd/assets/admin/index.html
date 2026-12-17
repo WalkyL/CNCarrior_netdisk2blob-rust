@@ -2442,7 +2442,6 @@ Copyright (c) 2026 walky
                 <button id="auth-capture-probe-preferred-browser-endpoint" class="secondary" type="button">探测首选端点</button>
                 <button id="auth-capture-probe-all-browser-endpoints" class="secondary" type="button">探测全部端点</button>
                 <button id="auth-capture-add-browser-endpoint" class="secondary" type="button">新增 CDP 端点</button>
-                <button id="save-auth-capture-policy-inline" class="primary" type="button">保存</button>
               </div>
               <div id="auth-capture-browser-endpoint-status" class="flash status-ok"></div>
               <div id="auth-capture-browser-endpoint-probe-feedback" class="flash"></div>
@@ -4710,8 +4709,10 @@ Copyright (c) 2026 walky
         'browser.cdp.down': '下移',
         'browser.cdp.remove': '删除',
         'browser.cdp.status.saving': '保存中…',
-        'browser.cdp.status.dirty': '有未保存的修改（%count% 个端点）',
+        'browser.cdp.status.dirty': '有未保存的修改（%count% 个端点），点端点右侧「保存」',
         'browser.cdp.status.saved': '已保存 · %count% 个端点',
+        'browser.cdp.card.save': '保存',
+        'browser.cdp.save.missing_url': '该 CDP 端点还没有填写地址，无法保存。',
         'browser.cdp.save.dirty': '保存浏览器 / CDP 设置…',
         'browser.cdp.save.idle': '保存浏览器 / CDP 设置',
         'browser.cdp.save.ok': '浏览器 / CDP 设置已保存。',
@@ -8558,7 +8559,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             <span class="cdp-chip"><strong>${escapeHtml(tr('OS', {}, 'OS'))}</strong>${escapeHtml(renderBrowserHelpOsName(state.os))}</span>
           </div>
           <div class="cdp-script-run-note">${escapeHtml(runNote)}</div>
-          <div class="cdp-script-help" style="margin-top:6px;">${escapeHtml(tr('CDP help template build', {}, 'CDP help template build'))}: <span class="mono">2026-12-18-cdp-liveness-saves3</span></div>
+          <div class="cdp-script-help" style="margin-top:6px;">${escapeHtml(tr('CDP help template build', {}, 'CDP help template build'))}: <span class="mono">2026-12-18-cdp-save-right</span></div>
           <div class="cdp-script-section">
             <div class="cdp-script-section-head">
               <div>
@@ -8618,7 +8619,6 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       ensureBrowserHelpState(true);
       renderBrowserHelpPanel();
       markAuthCaptureBrowserPolicyDirty();
-      scheduleAuthCaptureBrowserPolicySave(250);
     }
     function addAuthCaptureLlmEndpoint() {
       authCaptureLlmEndpointsState.push(normalizeLlmEndpointEntry({}, authCaptureLlmEndpointsState.length));
@@ -8638,14 +8638,10 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       }
       syncAuthCapturePanelHints();
       renderBrowserHelpPanel();
-      // commit=false is per-keystroke input: keep the panel responsive, but only a
-      // committed edit (change / blur) triggers a persistence round-trip.
-      if (commit) {
-        markAuthCaptureBrowserPolicyDirty();
-        scheduleAuthCaptureBrowserPolicySave(700);
-      } else {
-        markAuthCaptureBrowserPolicyDirty();
-      }
+      // commit=false is per-keystroke input: keep the panel responsive. Field edits
+      // are drafts until the card's right-side「保存」persists the whole policy; only
+      // the destructive remove auto-saves (so a deleted endpoint never comes back).
+      markAuthCaptureBrowserPolicyDirty();
     }
     function updateAuthCaptureLlmEndpoint(index, key, value) {
       const entry = authCaptureLlmEndpointsState[index];
@@ -8674,7 +8670,6 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       ensureBrowserHelpState(true);
       renderBrowserHelpPanel();
       markAuthCaptureBrowserPolicyDirty();
-      scheduleAuthCaptureBrowserPolicySave(250);
     }
     function moveAuthCaptureLlmEndpoint(index, offset) {
       const nextIndex = index + offset;
@@ -8704,7 +8699,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         return tr('browser.cdp.status.saving', {}, 'Saving…');
       }
       if (authCaptureBrowserPolicyDirty) {
-        return tr('browser.cdp.status.dirty', {}, `Unsaved changes (${count} endpoints)`);
+        return tr('browser.cdp.status.dirty', {}, `Unsaved changes (${count} endpoints) — press Save on an endpoint card`);
       }
       return tr('browser.cdp.status.saved', { count }, `Saved · ${count} endpoints`);
     }
@@ -8744,6 +8739,28 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       try {
         await saveAuthCapturePolicy();
         authCaptureBrowserPolicyDirty = false;
+      } catch (error) {
+        adminShowToast(tr('browser.cdp.save.failed', { error: String(error?.message || error) }, `Save failed: ${error?.message || error}`), 'warn');
+      } finally {
+        authCaptureBrowserSaveInFlight = false;
+        renderAuthCaptureBrowserEndpointStatus();
+      }
+    }
+    async function saveAuthCaptureBrowserEndpointFromCard(index) {
+      const entry = authCaptureBrowserEndpointsState[index];
+      if (entry && !String(entry.endpoint_url || '').trim()) {
+        adminShowToast(tr('browser.cdp.save.missing_url', {}, 'This CDP endpoint has no address yet; nothing to save.'), 'warn');
+        return;
+      }
+      if (authCaptureBrowserSaveInFlight) {
+        return;
+      }
+      authCaptureBrowserSaveInFlight = true;
+      renderAuthCaptureBrowserEndpointStatus();
+      try {
+        await saveAuthCapturePolicy();
+        authCaptureBrowserPolicyDirty = false;
+        adminShowToast(tr('browser.cdp.save.ok', {}, 'Browser / CDP settings saved.'), 'ok');
       } catch (error) {
         adminShowToast(tr('browser.cdp.save.failed', { error: String(error?.message || error) }, `Save failed: ${error?.message || error}`), 'warn');
       } finally {
@@ -9056,6 +9073,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
               <button class="secondary" type="button" data-browser-endpoint-move="${index}" data-browser-endpoint-offset="-1">${escapeHtml(tr('browser.cdp.up', {}, 'Up'))}</button>
               <button class="secondary" type="button" data-browser-endpoint-move="${index}" data-browser-endpoint-offset="1">${escapeHtml(tr('browser.cdp.down', {}, 'Down'))}</button>
               <button class="secondary" type="button" data-browser-endpoint-remove="${index}">${escapeHtml(tr('browser.cdp.remove', {}, 'Remove'))}</button>
+              <button class="primary" type="button" data-browser-endpoint-save="${index}">${escapeHtml(tr('browser.cdp.card.save', {}, 'Save'))}</button>
             </div>
           </div>
           <div class="browser-endpoint-grid">
@@ -20627,16 +20645,6 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
     document.getElementById('auth-capture-probe-preferred-browser-endpoint').addEventListener('click', probePreferredAuthCaptureBrowserEndpoint);
     document.getElementById('auth-capture-probe-all-browser-endpoints').addEventListener('click', probeAllAuthCaptureBrowserEndpoints);
     document.getElementById('auth-capture-add-browser-endpoint').addEventListener('click', addAuthCaptureBrowserEndpoint);
-    document.getElementById('save-auth-capture-policy-inline').addEventListener('click', async () => {
-      try {
-        await saveAuthCapturePolicy();
-        authCaptureBrowserPolicyDirty = false;
-        renderAuthCaptureBrowserEndpointStatus();
-        adminShowToast(tr('browser.cdp.save.ok', {}, 'Browser / CDP settings saved.'), 'ok');
-      } catch (error) {
-        adminShowToast(tr('browser.cdp.save.failed', { error: String(error?.message || error) }, `Save failed: ${error?.message || error}`), 'warn');
-      }
-    });
     document.getElementById('auth-capture-cdp-retest-liveness').addEventListener('click', () => {
       void refreshAuthCaptureCdpLiveness({ force: true });
     });
@@ -20689,6 +20697,11 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       const removeButton = event.target.closest('button[data-browser-endpoint-remove]');
       if (removeButton) {
         removeAuthCaptureBrowserEndpoint(Number(removeButton.dataset.browserEndpointRemove));
+        return;
+      }
+      const saveButton = event.target.closest('button[data-browser-endpoint-save]');
+      if (saveButton) {
+        void saveAuthCaptureBrowserEndpointFromCard(Number(saveButton.dataset.browserEndpointSave));
       }
     });
     document.getElementById('auth-capture-add-llm-endpoint').addEventListener('click', addAuthCaptureLlmEndpoint);
