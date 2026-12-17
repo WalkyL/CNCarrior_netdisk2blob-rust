@@ -5267,6 +5267,11 @@ Copyright (c) 2026 walky
       detail: '',
     };
     const authCaptureCdpLivenessTtlMs = 15000;
+    // The gateway's probe issues a plain request with no timeout: a CDP host that is
+    // off or firewall-filtered can hold the probe until the OS TCP timeout
+    // (tens of seconds to minutes). Bound it here so the login-assist gate always
+    // settles to live/down instead of sitting on "检测中" forever.
+    const authCaptureCdpProbeTimeoutMs = 6000;
     let authCaptureLlmEndpointsState = [];
     let browserHelpState = {
       endpointId: '',
@@ -8553,7 +8558,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             <span class="cdp-chip"><strong>${escapeHtml(tr('OS', {}, 'OS'))}</strong>${escapeHtml(renderBrowserHelpOsName(state.os))}</span>
           </div>
           <div class="cdp-script-run-note">${escapeHtml(runNote)}</div>
-          <div class="cdp-script-help" style="margin-top:6px;">${escapeHtml(tr('CDP help template build', {}, 'CDP help template build'))}: <span class="mono">2026-12-18-cdp-liveness-saves</span></div>
+          <div class="cdp-script-help" style="margin-top:6px;">${escapeHtml(tr('CDP help template build', {}, 'CDP help template build'))}: <span class="mono">2026-12-18-cdp-liveness-saves3</span></div>
           <div class="cdp-script-section">
             <div class="cdp-script-section-head">
               <div>
@@ -8810,14 +8815,15 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
     }
     async function refreshAuthCaptureCdpLiveness({ force = false } = {}) {
       const now = Date.now();
+      const endpoints = authCaptureBrowserEndpointsState.filter(entry => entry.enabled !== false && String(entry.endpoint_url || '').trim());
+      const total = endpoints.length;
       if (!force && authCaptureCdpLiveness.status === 'checking') {
         return;
       }
-      if (!force && (now - authCaptureCdpLiveness.checkedAt) < authCaptureCdpLivenessTtlMs) {
+      if (!force && (now - authCaptureCdpLiveness.checkedAt) < authCaptureCdpLivenessTtlMs
+          && authCaptureCdpLiveness.totalCount === total) {
         return;
       }
-      const endpoints = authCaptureBrowserEndpointsState.filter(entry => entry.enabled !== false && String(entry.endpoint_url || '').trim());
-      const total = endpoints.length;
       if (!total) {
         authCaptureCdpLiveness = { status: 'down', liveCount: 0, totalCount: 0, checkedAt: now, detail: 'no_enabled_endpoint' };
         renderAuthCaptureCdpLivenessBadges();
@@ -8832,16 +8838,24 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         const entry = endpoints[index];
         const stateIndex = authCaptureBrowserEndpointsState.indexOf(entry);
         try {
-          const payload = await fetchJson('/api/browser-cdp/probe', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              id: entry.id || authCaptureBrowserEndpointId(index),
-              endpoint_url: entry.endpoint_url || '',
-              target_selector: entry.target_selector || '',
-              target_timeout_ms: entry.target_timeout_ms || null,
-            }),
-          });
+          const probeController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const probeTimer = probeController ? setTimeout(() => probeController.abort(), authCaptureCdpProbeTimeoutMs) : null;
+          let payload;
+          try {
+            payload = await fetchJson('/api/browser-cdp/probe', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                id: entry.id || authCaptureBrowserEndpointId(index),
+                endpoint_url: entry.endpoint_url || '',
+                target_selector: entry.target_selector || '',
+                target_timeout_ms: entry.target_timeout_ms || null,
+              }),
+              signal: probeController ? probeController.signal : undefined,
+            });
+          } finally {
+            if (probeTimer) clearTimeout(probeTimer);
+          }
           if (payload?.ok) {
             live++;
           }
@@ -8935,6 +8949,8 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       }
       entry.probe_loading = true;
       renderAuthCaptureBrowserEndpoints();
+      const probeController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const probeTimer = probeController ? setTimeout(() => probeController.abort(), authCaptureCdpProbeTimeoutMs) : null;
       try {
         const payload = await fetchJson('/api/browser-cdp/probe', {
           method: 'POST',
@@ -8945,6 +8961,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             target_selector: entry.target_selector || '',
             target_timeout_ms: entry.target_timeout_ms || null,
           }),
+          signal: probeController ? probeController.signal : undefined,
         });
         entry.probe_result = payload;
         entry.detected_browser = String(payload?.discovered_version || '').trim();
@@ -8965,6 +8982,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         };
         setAuthCaptureBrowserProbeFeedback(error.message, 'warn');
       } finally {
+        if (probeTimer) clearTimeout(probeTimer);
         entry.probe_loading = false;
         renderAuthCaptureBrowserEndpoints();
       }
@@ -14909,16 +14927,23 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       if (!selector) {
         return null;
       }
-      return fetchJson('/api/browser-cdp/probe', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          id: endpoint.id || `flow-preflight-${String(flowId || 'unknown').trim() || 'unknown'}`,
-          endpoint_url: endpoint.endpoint_url,
-          target_selector: selector,
-          target_timeout_ms: endpoint.target_timeout_ms || null,
-        }),
-      });
+      const probeController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const probeTimer = probeController ? setTimeout(() => probeController.abort(), authCaptureCdpProbeTimeoutMs) : null;
+      try {
+        return await fetchJson('/api/browser-cdp/probe', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: endpoint.id || `flow-preflight-${String(flowId || 'unknown').trim() || 'unknown'}`,
+            endpoint_url: endpoint.endpoint_url,
+            target_selector: selector,
+            target_timeout_ms: endpoint.target_timeout_ms || null,
+          }),
+          signal: probeController ? probeController.signal : undefined,
+        });
+      } finally {
+        if (probeTimer) clearTimeout(probeTimer);
+      }
     }
     async function probePreferredBrowserEndpointForSelector(selector, targetTimeoutMs = null, endpointId = '') {
       const endpoint = authAssistantSelectedBrowserEndpoint(endpointId) || preferredAuthCaptureBrowserEndpoint();
@@ -14926,18 +14951,25 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       if (!endpoint?.endpoint_url || !normalizedSelector) {
         return null;
       }
-      return fetchJson('/api/browser-cdp/probe', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          id: endpoint.id || 'preferred-preflight',
-          endpoint_url: endpoint.endpoint_url,
-          target_selector: normalizedSelector,
-          target_timeout_ms: Number.isFinite(Number(targetTimeoutMs)) && Number(targetTimeoutMs) > 0
-            ? Number(targetTimeoutMs)
-            : (endpoint.target_timeout_ms || null),
-        }),
-      });
+      const probeController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const probeTimer = probeController ? setTimeout(() => probeController.abort(), authCaptureCdpProbeTimeoutMs) : null;
+      try {
+        return await fetchJson('/api/browser-cdp/probe', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            id: endpoint.id || 'preferred-preflight',
+            endpoint_url: endpoint.endpoint_url,
+            target_selector: normalizedSelector,
+            target_timeout_ms: Number.isFinite(Number(targetTimeoutMs)) && Number(targetTimeoutMs) > 0
+              ? Number(targetTimeoutMs)
+              : (endpoint.target_timeout_ms || null),
+          }),
+          signal: probeController ? probeController.signal : undefined,
+        });
+      } finally {
+        if (probeTimer) clearTimeout(probeTimer);
+      }
     }
     async function detectLoggedInBrowserFlowTargets(catalogPayload, flowIds, endpointId = '') {
       const detections = [];
