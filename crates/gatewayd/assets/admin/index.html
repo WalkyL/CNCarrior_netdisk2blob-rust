@@ -8306,6 +8306,50 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         preNodes[1].textContent = buildBrowserHelpVerifyScript(state);
       }
     }
+    function bindBrowserHelpPanelEvents(panel) {
+      const byField = (name) => panel.querySelector(`[data-brh-field="${name}"]`);
+      const bindChange = (name, apply) => {
+        const el = byField(name);
+        if (el) {
+          el.addEventListener('change', () => apply(el.value));
+        }
+      };
+      // The gateway admin CSP is script-src 'self' 'nonce-…' with no 'unsafe-inline',
+      // which blocks ALL inline on* handlers. The panel therefore must bind its own
+      // listeners here after every render instead of using onclick/oninput/onchange
+      // attributes (those are silently ignored under the served CSP).
+      const host = byField('host');
+      if (host) {
+        host.addEventListener('input', () => updateBrowserHelpFieldLive('hostOverride', host));
+        host.addEventListener('change', () => updateBrowserHelpField('hostOverride', host.value));
+      }
+      const port = byField('port');
+      if (port) {
+        port.addEventListener('input', () => updateBrowserHelpFieldLive('portOverride', port));
+        port.addEventListener('change', () => updateBrowserHelpField('portOverride', port.value));
+      }
+      const version = byField('version');
+      if (version) {
+        version.addEventListener('input', () => updateBrowserHelpFieldLive('versionOverride', version));
+        version.addEventListener('change', () => updateBrowserHelpField('versionOverride', version.value));
+      }
+      bindChange('endpoint', (value) => updateBrowserHelpField('endpointId', value));
+      bindChange('os', (value) => updateBrowserHelpField('os', value));
+      bindChange('browser', (value) => updateBrowserHelpField('browser', value));
+      bindChange('shell', (value) => updateBrowserHelpField('shell', value));
+      const generate = panel.querySelector('[data-brh-action="generate"]');
+      if (generate) {
+        generate.addEventListener('click', () => regenerateBrowserHelpScript());
+      }
+      const copyPrimary = panel.querySelector('[data-brh-action="copy-primary"]');
+      if (copyPrimary) {
+        copyPrimary.addEventListener('click', () => copyBrowserHelpScript('primary'));
+      }
+      const copyVerify = panel.querySelector('[data-brh-action="copy-verify"]');
+      if (copyVerify) {
+        copyVerify.addEventListener('click', () => copyBrowserHelpScript('verify'));
+      }
+    }
     function flushBrowserHelpInput() {
       // Commit a field that is still focused. The LAN host / port / browser / shell
       // inputs use onchange, so an operator who typed a value but has not blurred
@@ -8375,41 +8419,41 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
           <div class="cdp-script-controls-grid">
             <label class="cdp-script-wide">
               ${escapeHtml(tr('Target CDP Endpoint', {}, 'Target CDP Endpoint'))}
-              <select onchange="updateBrowserHelpField('endpointId', this.value)">
+              <select data-brh-field="endpoint">
                 <option value="" ${state.endpointId ? '' : 'selected'}>${escapeHtml(tr('No endpoint selected, enter host manually', {}, 'No endpoint selected, enter host manually'))}</option>
                 ${endpoints.map(entry => `<option value="${escapeHtmlAttr(entry.id || '')}" ${String(entry.id || '') === state.endpointId ? 'selected' : ''}>${escapeHtml(entry.label || entry.endpoint_url || entry.id || 'endpoint')}</option>`).join('')}
               </select>
             </label>
             <label>
               ${escapeHtml(tr('LAN Host / IP', {}, 'LAN Host / IP'))}
-              <input type="text" value="${escapeHtmlAttr(state.host)}" oninput="updateBrowserHelpFieldLive('hostOverride', this)" onchange="updateBrowserHelpField('hostOverride', this.value)" />
+              <input type="text" value="${escapeHtmlAttr(state.host)}" data-brh-field="host" />
               <div class="cdp-script-help">${escapeHtml(tr('Fill the browser host LAN address that the gateway can actually reach.', {}, 'Fill the browser host LAN address that the gateway can actually reach.'))}</div>
             </label>
             <label>
               ${escapeHtml(tr('CDP Port', {}, 'CDP Port'))}
-              <input type="number" min="1" max="65535" value="${escapeHtmlAttr(String(state.port))}" oninput="updateBrowserHelpFieldLive('portOverride', this)" onchange="updateBrowserHelpField('portOverride', this.value)" />
+              <input type="number" min="1" max="65535" value="${escapeHtmlAttr(String(state.port))}" data-brh-field="port" />
             </label>
             <label>
               ${escapeHtml(tr('Target OS', {}, 'Target OS'))}
-              <select onchange="updateBrowserHelpField('os', this.value)">
+              <select data-brh-field="os">
                 ${renderBrowserHelpOsOptions(selectedOs)}
               </select>
             </label>
             <label>
               ${escapeHtml(tr('Browser', {}, 'Browser'))}
-              <select onchange="updateBrowserHelpField('browser', this.value)">
+              <select data-brh-field="browser">
                 ${renderBrowserHelpBrowserOptions(selectedBrowser)}
               </select>
             </label>
             <label>
               ${escapeHtml(tr('Script Type', {}, 'Script Type'))}
-              <select ${state.os === 'windows' ? '' : 'disabled'} onchange="updateBrowserHelpField('shell', this.value)">
+              <select ${state.os === 'windows' ? '' : 'disabled'} data-brh-field="shell">
                 ${renderBrowserHelpShellOptions(shellValue, state.os)}
               </select>
             </label>
             <label class="cdp-script-wide">
               ${escapeHtml(tr('Browser Version Note', {}, 'Browser Version Note'))}
-              <input type="text" value="${escapeHtmlAttr(state.version)}" placeholder="${escapeHtmlAttr(tr('browser.help.browser.auto', {}, 'Auto'))}" oninput="updateBrowserHelpFieldLive('versionOverride', this)" onchange="updateBrowserHelpField('versionOverride', this.value)" />
+              <input type="text" value="${escapeHtmlAttr(state.version)}" placeholder="${escapeHtmlAttr(tr('browser.help.browser.auto', {}, 'Auto'))}" data-brh-field="version" />
               <div class="cdp-script-help">${escapeHtml(tr('This is only an operator reminder. It normally does not change the generated commands.', {}, 'This is only an operator reminder. It normally does not change the generated commands.'))}</div>
             </label>
           </div>
@@ -8419,7 +8463,7 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
             <span class="cdp-chip"><strong>${escapeHtml(tr('OS', {}, 'OS'))}</strong>${escapeHtml(renderBrowserHelpOsName(state.os))}</span>
           </div>
           <div class="cdp-script-run-note">${escapeHtml(runNote)}</div>
-          <div class="cdp-script-help" style="margin-top:6px;">${escapeHtml(tr('CDP help template build', {}, 'CDP help template build'))}: <span class="mono">2026-12-17-livehost-04be3a3</span></div>
+          <div class="cdp-script-help" style="margin-top:6px;">${escapeHtml(tr('CDP help template build', {}, 'CDP help template build'))}: <span class="mono">2026-12-17-csp-addlistener</span></div>
           <div class="cdp-script-section">
             <div class="cdp-script-section-head">
               <div>
@@ -8427,8 +8471,8 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
                 <div class="cdp-script-section-sub">${escapeHtml(tr('Run this on the browser host. It tries to add only the missing pieces and keeps using the same dedicated CDP profile.', {}, 'Run this on the browser host. It tries to add only the missing pieces and keeps using the same dedicated CDP profile.'))}</div>
               </div>
               <div style="display:flex;gap:8px;">
-                <button class="secondary" type="button" onclick="regenerateBrowserHelpScript()">${escapeHtml(tr('Generate Script', {}, 'Generate Script'))}</button>
-                <button class="secondary" type="button" onclick="copyBrowserHelpScript('primary')">${escapeHtml(tr('Copy Script', {}, 'Copy Script'))}</button>
+                <button class="secondary" type="button" data-brh-action="generate">${escapeHtml(tr('Generate Script', {}, 'Generate Script'))}</button>
+                <button class="secondary" type="button" data-brh-action="copy-primary">${escapeHtml(tr('Copy Script', {}, 'Copy Script'))}</button>
               </div>
             </div>
             <pre>${escapeHtml(buildBrowserHelpPrimaryScript(state))}</pre>
@@ -8439,13 +8483,14 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
                 <div class="cdp-script-section-title">${escapeHtml(tr('Verification Commands', {}, 'Verification Commands'))}</div>
                 <div class="cdp-script-section-sub">${escapeHtml(tr('After the main script finishes, confirm that both 127.0.0.1 and the LAN address can reach /json/version.', {}, 'After the main script finishes, confirm that both 127.0.0.1 and the LAN address can reach /json/version.'))}</div>
               </div>
-              <button class="secondary" type="button" onclick="copyBrowserHelpScript('verify')">${escapeHtml(tr('Copy Script', {}, 'Copy Script'))}</button>
+              <button class="secondary" type="button" data-brh-action="copy-verify">${escapeHtml(tr('Copy Script', {}, 'Copy Script'))}</button>
             </div>
             <pre>${escapeHtml(buildBrowserHelpVerifyScript(state))}</pre>
           </div>
         </div>
       `;
       applyStaticTranslations(panel);
+      bindBrowserHelpPanelEvents(panel);
     }
     function normalizeLlmEndpointEntry(entry, index) {
       return {
@@ -17436,8 +17481,8 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
               ${fuseErrors.length ? `<p>当前错误：${escapeHtml(fuseErrors[0])}</p>` : ''}
             </div>
             <div class="smb-runtime-guidance-actions">
-              <button class="secondary" type="button" onclick="copySmbRuntimeGuidance('host').catch(error => setSmbSidecarFeedback(error.message || String(error), 'warn'))">复制宿主机命令</button>
-              <button class="secondary" type="button" onclick="copySmbRuntimeGuidance('guest').catch(error => setSmbSidecarFeedback(error.message || String(error), 'warn'))">复制容器内命令</button>
+              <button class="secondary" type="button" data-smbrt-copy="host">复制宿主机命令</button>
+              <button class="secondary" type="button" data-smbrt-copy="guest">复制容器内命令</button>
             </div>
           </div>
           <div class="smb-runtime-command-grid">
@@ -17584,6 +17629,14 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
       summaryNode.textContent = summaryParts.join(' | ');
       guidanceNode.innerHTML = renderSmbFuseGuidance(runtime);
       guidanceNode.hidden = !guidanceNode.innerHTML;
+      // The gateway admin CSP has no 'unsafe-inline', so inline onclick handlers are
+      // blocked; bind the guidance copy buttons after the render instead.
+      guidanceNode.querySelectorAll('[data-smbrt-copy]').forEach((button) => {
+        button.addEventListener('click', () => {
+          copySmbRuntimeGuidance(button.getAttribute('data-smbrt-copy'))
+            .catch((error) => setSmbSidecarFeedback(error.message || String(error), 'warn'));
+        });
+      });
       const statCards = [
         {
           label: 'State',
