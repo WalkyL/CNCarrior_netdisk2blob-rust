@@ -5219,6 +5219,11 @@ Copyright (c) 2026 walky
     let authCaptureLlmEndpointsState = [];
     let browserHelpState = {
       endpointId: '',
+      // True once the operator has explicitly chosen a dropdown entry, including the
+      // "No endpoint selected, enter host manually" entry. Without this flag an empty
+      // endpointId is indistinguishable from "nothing picked yet", so selecting the
+      // manual entry was overwritten back to endpoints[0] and could never be selected.
+      endpointIdTouched: false,
       hostOverride: '',
       hostOverrideTouched: false,
       portOverride: '',
@@ -7976,8 +7981,13 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
         if (matched) {
           return matched;
         }
+        // Stale id (the endpoint was removed): fall through to the first remaining
+        // endpoint so the panel keeps a usable selection.
+        return endpoints[0] || null;
       }
-      return endpoints[0] || null;
+      // Empty id: manual entry once the operator explicitly picked the manual option;
+      // only auto-select the first endpoint before any choice (first render).
+      return browserHelpState.endpointIdTouched ? null : (endpoints[0] || null);
     }
     function browserHelpEndpointDefaults(entry) {
       const detected = detectLocalBrowserHelpEnvironment();
@@ -8253,12 +8263,16 @@ return `<option value="${escapeHtmlAttr(optionValue)}" ${optionValue === value ?
     }
     function updateBrowserHelpField(field, value) {
       if (field === 'endpointId') {
-        browserHelpState.endpointId = String(value || '').trim();
-        // Switching the target endpoint is an explicit operator choice to load that
-        // endpoint's address, so clear the explicit-override flags and let the reset
-        // apply the newly selected endpoint's host/port (same as before this fix).
-        browserHelpState.hostOverrideTouched = false;
-        browserHelpState.portOverrideTouched = false;
+        const pickedId = String(value || '').trim();
+        browserHelpState.endpointId = pickedId;
+        // Explicit operator choice: a real endpoint loads that address, while the
+        // manual entry ("") keeps the host/port already typed and must not snap back
+        // to the first endpoint.
+        browserHelpState.endpointIdTouched = true;
+        if (pickedId) {
+          browserHelpState.hostOverrideTouched = false;
+          browserHelpState.portOverrideTouched = false;
+        }
         ensureBrowserHelpState(true);
       } else if (field === 'os') {
         browserHelpState.os = String(value || '').trim();
