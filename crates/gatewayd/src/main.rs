@@ -5733,6 +5733,11 @@ impl AuthCapturePolicy {
     fn apply_input(&mut self, input: AuthCapturePolicyInput) {
         self.enabled = input.enabled;
         self.broker_url = normalize_secret_field(input.broker_url);
+        // An explicitly provided endpoint list is authoritative (empty = none); the
+        // legacy single-endpoint fields only re-derive the list when the input omits it
+        // (old-format payloads), so a delete-all can never be silently resurrected.
+        let browser_list_provided = input.browser_endpoints.is_some();
+        let llm_list_provided = input.llm_endpoints.is_some();
         self.browser_endpoints = auth_capture_browser_endpoints_from_input(
             input.browser_endpoints,
             input.cdp_endpoint_url.clone(),
@@ -5741,11 +5746,15 @@ impl AuthCapturePolicy {
             &self.browser_endpoints,
         );
         let legacy_endpoint = self.browser_endpoints.first().cloned().or_else(|| {
-            auth_capture_browser_endpoint_from_legacy_fields(
-                input.cdp_endpoint_url.clone(),
-                input.cdp_target_selector.clone(),
-                input.cdp_target_timeout_ms,
-            )
+            if browser_list_provided {
+                None
+            } else {
+                auth_capture_browser_endpoint_from_legacy_fields(
+                    input.cdp_endpoint_url.clone(),
+                    input.cdp_target_selector.clone(),
+                    input.cdp_target_timeout_ms,
+                )
+            }
         });
         self.cdp_endpoint_url = legacy_endpoint
             .as_ref()
@@ -5755,7 +5764,13 @@ impl AuthCapturePolicy {
             .browser_endpoints
             .first()
             .and_then(|entry| entry.target_timeout_ms)
-            .or(input.cdp_target_timeout_ms.filter(|value| *value > 0));
+            .or_else(|| {
+                if browser_list_provided {
+                    None
+                } else {
+                    input.cdp_target_timeout_ms.filter(|value| *value > 0)
+                }
+            });
         self.llm_analysis_enabled = input.llm_analysis_enabled;
         self.llm_endpoints = auth_capture_llm_endpoints_from_input(
             input.llm_endpoints,
@@ -5769,15 +5784,19 @@ impl AuthCapturePolicy {
             },
         );
         let legacy_llm = self.llm_endpoints.first().cloned().or_else(|| {
-            auth_capture_llm_endpoint_from_legacy_fields(
-                input.llm_endpoint.clone(),
-                input.llm_model_id.clone(),
-                if input.clear_llm_api_key {
-                    None
-                } else {
-                    input.llm_api_key.clone()
-                },
-            )
+            if llm_list_provided {
+                None
+            } else {
+                auth_capture_llm_endpoint_from_legacy_fields(
+                    input.llm_endpoint.clone(),
+                    input.llm_model_id.clone(),
+                    if input.clear_llm_api_key {
+                        None
+                    } else {
+                        input.llm_api_key.clone()
+                    },
+                )
+            }
         });
         self.llm_endpoint = legacy_llm.as_ref().map(|entry| entry.endpoint_url.clone());
         self.llm_model_id = legacy_llm.as_ref().map(|entry| entry.model_id.clone());
@@ -10847,34 +10866,39 @@ fn auth_capture_browser_endpoints_from_input(
         .iter()
         .map(|entry| (entry.id.clone(), entry))
         .collect::<HashMap<_, _>>();
-    let mut endpoints = browser_endpoints
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let mut normalized = normalize_auth_capture_browser_endpoint(entry, index)?;
-            let endpoint_id = normalized.id.clone();
-            preserve_auth_capture_browser_endpoint_detected_metadata(
-                &mut normalized,
-                existing_by_id.get(endpoint_id.as_str()).copied(),
+    // An explicitly provided list is authoritative: an empty list means "no endpoints"
+    // and must NOT be re-derived from the legacy single-endpoint fields, otherwise a
+    // delete-all would silently resurrect an endpoint on the next save. The legacy
+    // fields apply only when the list is absent (old-format payloads).
+    match browser_endpoints {
+        Some(list) => list
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let mut normalized = normalize_auth_capture_browser_endpoint(entry, index)?;
+                let endpoint_id = normalized.id.clone();
+                preserve_auth_capture_browser_endpoint_detected_metadata(
+                    &mut normalized,
+                    existing_by_id.get(endpoint_id.as_str()).copied(),
+                );
+                Some(normalized)
+            })
+            .collect(),
+        None => {
+            let mut endpoints = auth_capture_browser_endpoints_from_legacy_fields(
+                legacy_endpoint_url,
+                legacy_target_selector,
+                legacy_target_timeout_ms,
             );
-            Some(normalized)
-        })
-        .collect::<Vec<_>>();
-    if endpoints.is_empty() {
-        endpoints = auth_capture_browser_endpoints_from_legacy_fields(
-            legacy_endpoint_url,
-            legacy_target_selector,
-            legacy_target_timeout_ms,
-        );
-        for endpoint in &mut endpoints {
-            preserve_auth_capture_browser_endpoint_detected_metadata(
-                endpoint,
-                existing_by_id.get(endpoint.id.as_str()).copied(),
-            );
+            for endpoint in &mut endpoints {
+                preserve_auth_capture_browser_endpoint_detected_metadata(
+                    endpoint,
+                    existing_by_id.get(endpoint.id.as_str()).copied(),
+                );
+            }
+            endpoints
         }
     }
-    endpoints
 }
 
 fn auth_capture_llm_endpoints_from_input(
@@ -10884,28 +10908,28 @@ fn auth_capture_llm_endpoints_from_input(
     legacy_model_id: Option<String>,
     legacy_api_key: Option<String>,
 ) -> Vec<AuthCaptureLlmEndpoint> {
-    let mut endpoints = llm_endpoints
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let existing_api_key = normalize_secret_field(entry.id.clone()).and_then(|entry_id| {
-                existing_endpoints
-                    .iter()
-                    .find(|existing| existing.id == entry_id)
-                    .and_then(|existing| existing.api_key.clone())
-            });
-            normalize_auth_capture_llm_endpoint(entry, index, existing_api_key)
-        })
-        .collect::<Vec<_>>();
-    if endpoints.is_empty() {
-        endpoints = auth_capture_llm_endpoints_from_legacy_fields(
+    // Same authority rule as browser endpoints: an explicit list (even empty) wins;
+    // legacy single-endpoint fields apply only when the list is absent (old-format).
+    match llm_endpoints {
+        Some(list) => list
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let existing_api_key = normalize_secret_field(entry.id.clone()).and_then(|entry_id| {
+                    existing_endpoints
+                        .iter()
+                        .find(|existing| existing.id == entry_id)
+                        .and_then(|existing| existing.api_key.clone())
+                });
+                normalize_auth_capture_llm_endpoint(entry, index, existing_api_key)
+            })
+            .collect(),
+        None => auth_capture_llm_endpoints_from_legacy_fields(
             legacy_endpoint_url,
             legacy_model_id,
             legacy_api_key,
-        );
+        ),
     }
-    endpoints
 }
 
 fn auth_capture_llm_endpoints_for_policy(
@@ -50208,6 +50232,59 @@ mod tests {
         assert_eq!(loaded.cdp_target_selector, saved.cdp_target_selector);
         assert_eq!(loaded.cdp_target_timeout_ms, saved.cdp_target_timeout_ms);
         assert_eq!(loaded.browser_endpoints, saved.browser_endpoints);
+    }
+
+    // Delete-all authority: an explicit empty endpoint list must win over the legacy
+    // single-endpoint fields, otherwise removing every endpoint would silently
+    // resurrect one on the next save and make the delete look like it never landed.
+    #[tokio::test]
+    async fn auth_capture_policy_explicit_empty_lists_never_resurrect_legacy_fields() {
+        let state = test_state();
+
+        let Json(saved) = update_auth_capture_policy(
+            State(state.clone()),
+            Json(AuthCapturePolicyInput {
+                enabled: true,
+                broker_url: None,
+                browser_endpoints: Some(vec![]),
+                cdp_endpoint_url: Some("http://127.0.0.1:9222".to_string()),
+                cdp_target_selector: Some("url:https://pan.wo.cn/*".to_string()),
+                cdp_target_timeout_ms: Some(15000),
+                llm_analysis_enabled: true,
+                llm_endpoints: Some(vec![]),
+                llm_endpoint: Some("http://llm.internal:1234/v1".to_string()),
+                llm_model_id: Some("test-model".to_string()),
+                llm_api_key: Some("rotate-me".to_string()),
+                clear_llm_api_key: false,
+            }),
+        )
+        .await
+        .expect("auth capture policy update should succeed");
+
+        assert!(
+            saved.browser_endpoints.is_empty(),
+            "an explicit empty CDP list must not resurrect a legacy endpoint"
+        );
+        assert_eq!(saved.cdp_endpoint_url, None);
+        assert_eq!(saved.cdp_target_selector, None);
+        assert_eq!(saved.cdp_target_timeout_ms, None);
+        assert!(
+            saved.llm_endpoints.is_empty(),
+            "an explicit empty LLM list must not resurrect a legacy endpoint"
+        );
+        assert_eq!(saved.llm_endpoint, None);
+        assert_eq!(saved.llm_model_id, None);
+        assert!(!saved.llm_api_key_present);
+
+        let Json(loaded) = get_auth_capture_policy(State(state))
+            .await
+            .expect("auth capture policy lookup should succeed");
+        assert!(loaded.browser_endpoints.is_empty());
+        assert_eq!(loaded.cdp_endpoint_url, None);
+        assert_eq!(loaded.cdp_target_timeout_ms, None);
+        assert!(loaded.llm_endpoints.is_empty());
+        assert_eq!(loaded.llm_endpoint, None);
+        assert_eq!(loaded.llm_model_id, None);
     }
 
     #[test]
